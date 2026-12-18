@@ -1,0 +1,50 @@
+# Architecture & Threat Model
+
+`ai-vault` treats every AI agent session (Lima guest VM or Apple `container` microVM) as **untrusted** from the macOS host's point of view.
+
+---
+
+## Trust Zones
+
+| Zone | Trust Assumption |
+| :--- | :--- |
+| **macOS Host & Keychain** | Trusted. Holds raw cloud API keys, host SSH keys (`~/.ssh`), and runs `ai-proxy`. |
+| **Encrypted Sparse Bundle (`~/.ai-vault.sparsebundle`)** | Trusted at rest (AES-256 APFS). Unmounted and inaccessible without passphrase once `vault-lock` runs. |
+| **Guest VM / MicroVM** | **Untrusted.** Agents have broad execution rights inside the guest (including `sudo` in Lima VMs). Guest RAM, disk, env vars, and network egress are assumed inspectable by prompt-injected code. |
+| **Mounted / Pulled Workspace Files** | **Untrusted.** Live mounts give real-time IDE ergonomics at the cost of allowing the guest to edit `$PWD`. Use `--copy` + `vault-pull` for untrusted repos. |
+
+---
+
+## Security Controls
+
+### 1. Host-Side Credential-Injecting Proxy (`bin/ai-proxy`)
+Without a proxy, any raw `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` placed inside a VM or container environment can be read and exfiltrated by a prompt-injected agent.
+
+With `ai-proxy`:
+- Raw keys are loaded directly from macOS Keychain on the host and **never enter the guest**.
+- Each session generates a fresh 256-bit capability token (`ai_cap_<hex>`), verified in constant time (`hmac.compare_digest`). Exfiltrating the capability token off-host is useless.
+- **Default-deny route allowlist** (all other methods/paths return `403`, path traversal sequences are rejected):
+
+| Prefix | Pinned Upstream | Injected Header | Allowed Routes |
+| :--- | :--- | :--- | :--- |
+| `/anthropic` | `https://api.anthropic.com` | `x-api-key` | `POST /v1/messages`, `POST /v1/messages/count_tokens` |
+| `/openai` | `https://api.openai.com` | `Authorization: Bearer` | `POST /v1/responses`, `POST /v1/chat/completions` |
+| `/gemini` | `https://generativelanguage.googleapis.com` | `x-goog-api-key` | `POST /v1beta/models/*:generateContent`, `*:streamGenerateContent` |
+| `/openrouter` | `https://openrouter.ai/api` | `Authorization: Bearer` | `POST /v1/chat/completions`, `POST /v1/responses` |
+
+- **Lima transport:** `ai-proxy` binds strictly to `127.0.0.1:<ephemeral-port>` and is exposed into the guest via a dedicated `ssh -R` reverse tunnel (`ControlMaster=no`) torn down in the zsh `always` block.
+- **Apple `container` transport:** `ai-proxy` binds to the `container` vmnet bridge (`192.168.64.1`, or `0.0.0.0` with strict `--allow-cidr 192.168.64.0/24` socket source-IP filtering when vmnet creates the bridge dynamically) + capability token auth.
+
+### 2. Copy Mode vs. Live-Mount Mode (`.git/hooks` Protection)
+- **Live-mount (`vault` / `oc` / `ai-tmp .`):** Fast two-way sync with your Mac IDE. On entry, `ai-vault` snapshots SHA-256 digests of `.git/config` and `.git/hooks/*` and warns immediately on exit if either was modified—preventing silent hook injection before your next host `git push`.
+- **Copy mode (`vault --copy` / `oc --copy` / `ai-tmp --copy`):** Zero host mounts (`--mount-none`). Changes are pulled back with `vault-pull`, which runs `rsync --safe-links --exclude='.git/'` into a staging folder and shows `diff -rq` before you merge.
+- **Host path guardrails:** Both `vault` and `ai-tmp` refuse to mount or copy `/`, `~`, or `~/.ssh`.
+
+### 3. Per-Project VM Isolation & Socket Path Budget
+- Each project gets its own cloned Lima VM named `p-<slug>-<4-char-hash>` (max 21 chars), cloned copy-on-write from a stopped `vault-base` golden template with **Rosetta (`x86_64`)** enabled.
+- Maximum Unix socket path length: `/Volumes/AIVault/lima/<21 chars>/sock/ssh.sock` = 61 bytes, safely below macOS's 104-byte `SUN_LEN` limit.
+
+### 4. Operational Hygiene
+- Never forward `SSH_AUTH_SOCK` into VMs or containers.
+- Commit local work before running unattended agent tasks on a live-mounted `$PWD`.
+- Perform `git push` from your Mac host (or use a fine-grained single-repo token).

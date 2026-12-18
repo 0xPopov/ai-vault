@@ -1,0 +1,253 @@
+#!/usr/bin/env bash
+# ai-sandbox: Helper CLI for ai-vault (keychain, VM naming, git-hook hashing, golden base VM, copy/pull).
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+AI_VAULT_BUNDLE="${AI_VAULT_BUNDLE:-$HOME/.ai-vault.sparsebundle}"
+AI_VAULT_VOL="${AI_VAULT_VOL:-/Volumes/AIVault}"
+AI_VAULT_LIMA="${AI_VAULT_LIMA:-$AI_VAULT_VOL/lima}"
+
+provider_to_env() {
+  case "$(echo "$1" | tr '[:upper:]' '[:lower:]')" in
+    anthropic)  echo "ANTHROPIC_API_KEY" ;;
+    openai)     echo "OPENAI_API_KEY" ;;
+    gemini)     echo "GEMINI_API_KEY" ;;
+    openrouter) echo "OPENROUTER_API_KEY" ;;
+    *)
+      echo "Unknown provider: $1 (supported: anthropic, openai, gemini, openrouter)" >&2
+      return 1
+      ;;
+  esac
+}
+
+cmd_keys() {
+  local sub="${1:-list}"
+  shift || true
+  case "$sub" in
+    set)
+      local prov="${1:-}"
+      if [[ -z "$prov" ]]; then
+        echo "Usage: ai-keys set <anthropic|openai|gemini|openrouter>" >&2
+        return 1
+      fi
+      local env_var
+      env_var="$(provider_to_env "$prov")"
+      echo "Saving $env_var to macOS Keychain (service: ai-sandbox:$env_var)..."
+      security add-generic-password -U -a "$USER" -s "ai-sandbox:$env_var" -w
+      echo "Saved $prov key in macOS Keychain."
+      ;;
+    rm|delete)
+      local prov="${1:-}"
+      if [[ -z "$prov" ]]; then
+        echo "Usage: ai-keys rm <anthropic|openai|gemini|openrouter>" >&2
+        return 1
+      fi
+      local env_var
+      env_var="$(provider_to_env "$prov")"
+      security delete-generic-password -a "$USER" -s "ai-sandbox:$env_var" >/dev/null 2>&1 || true
+      echo "Removed $prov key from macOS Keychain."
+      ;;
+    list|ls)
+      printf "%-12s %-22s %s\n" "PROVIDER" "KEYCHAIN SERVICE" "STATUS"
+      for prov in anthropic openai gemini openrouter; do
+        local env_var status_str
+        env_var="$(provider_to_env "$prov")"
+        if security find-generic-password -a "$USER" -s "ai-sandbox:$env_var" >/dev/null 2>&1; then
+          status_str="configured (Keychain)"
+        else
+          status_str="not set"
+        fi
+        printf "%-12s %-22s %s\n" "$prov" "ai-sandbox:$env_var" "$status_str"
+      done
+      ;;
+    *)
+      echo "Usage: ai-keys <list|set|rm> [anthropic|openai|gemini|openrouter]" >&2
+      return 1
+      ;;
+  esac
+}
+
+cmd_vm_name() {
+  local dir_path="$1"
+  python3 - "$dir_path" <<'PY'
+import hashlib, os, re, sys
+p = os.path.realpath(sys.argv[1])
+base = os.path.basename(p).lower()
+slug = re.sub(r"[^a-z0-9]+", "-", base).strip("-")
+if not slug:
+    slug = "proj"
+slug = slug[:14].rstrip("-") or "proj"
+h = hashlib.sha256(p.encode("utf-8")).hexdigest()[:4]
+print(f"p-{slug}-{h}")
+PY
+}
+
+cmd_git_fingerprint() {
+  local dir_path="$1"
+  if [[ ! -d "$dir_path/.git" ]]; then
+    return 0
+  fi
+  python3 - "$dir_path/.git" <<'PY'
+import hashlib, os, sys
+git_dir = sys.argv[1]
+entries = []
+cfg = os.path.join(git_dir, "config")
+if os.path.isfile(cfg):
+    with open(cfg, "rb") as f:
+        entries.append(("config", hashlib.sha256(f.read()).hexdigest()))
+hooks_dir = os.path.join(git_dir, "hooks")
+if os.path.isdir(hooks_dir):
+    for root, _, files in os.walk(hooks_dir):
+        for fn in sorted(files):
+            if fn.endswith(".sample"):
+                continue
+            full = os.path.join(root, fn)
+            rel = os.path.relpath(full, git_dir)
+            try:
+                with open(full, "rb") as f:
+                    entries.append((rel, hashlib.sha256(f.read()).hexdigest()))
+            except OSError:
+                entries.append((rel, "UNREADABLE"))
+for rel, digest in sorted(entries):
+    print(f"{digest}  {rel}")
+PY
+}
+
+cmd_init_base() {
+  if [[ ! -d "$AI_VAULT_VOL" ]]; then
+    echo "Error: $AI_VAULT_VOL is not mounted. Unlock your vault first:" >&2
+    echo "  diskutil image attach \"$AI_VAULT_BUNDLE\"" >&2
+    return 1
+  fi
+
+  local base_cpus="${AI_VAULT_BASE_CPUS:-6}"
+  local base_mem="${AI_VAULT_BASE_MEMORY:-12}"
+  local base_disk="${AI_VAULT_BASE_DISK:-100}"
+
+  if LIMA_HOME="$AI_VAULT_LIMA" limactl list -q 2>/dev/null | grep -qx "vault-base"; then
+    echo "vault-base already exists in $AI_VAULT_LIMA."
+    return 0
+  fi
+
+  echo "Creating golden base VM 'vault-base' (Ubuntu + dev tools + Node + OpenCode v2 + Rosetta)..."
+  LIMA_HOME="$AI_VAULT_LIMA" limactl start --yes --name=vault-base \
+    --vm-type=vz --rosetta \
+    --cpus="$base_cpus" --memory="$base_mem" --disk="$base_disk" \
+    --mount-none template:default
+
+  LIMA_HOME="$AI_VAULT_LIMA" limactl shell vault-base bash -lc '
+    set -e
+    sudo apt-get update && sudo apt-get install -y \
+      git curl jq ripgrep python3-venv build-essential ca-certificates rsync
+    if command -v snap >/dev/null 2>&1; then
+      sudo snap install node --classic
+    else
+      curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+      sudo apt-get install -y nodejs
+    fi
+    export PATH="/snap/bin:$PATH"
+    sudo env "PATH=$PATH" npm install -g @opencode/cli
+    opencode --version
+  '
+
+  echo "Stopping vault-base so it is ready for fast APFS copy-on-write cloning..."
+  LIMA_HOME="$AI_VAULT_LIMA" limactl stop vault-base
+  echo "Golden base VM 'vault-base' is ready."
+}
+
+cmd_upgrade() {
+  if [[ -d "$AI_VAULT_VOL" ]] && LIMA_HOME="$AI_VAULT_LIMA" limactl list -q 2>/dev/null | grep -qx "vault-base"; then
+    echo "Upgrading OpenCode v2 and packages inside vault-base..."
+    LIMA_HOME="$AI_VAULT_LIMA" limactl start vault-base
+    LIMA_HOME="$AI_VAULT_LIMA" limactl shell vault-base bash -lc '
+      set -e
+      export PATH="/snap/bin:$PATH"
+      sudo apt-get update && sudo apt-get upgrade -y
+      sudo env "PATH=$PATH" npm install -g @opencode/cli@latest
+      opencode --version
+    '
+    LIMA_HOME="$AI_VAULT_LIMA" limactl stop vault-base
+  else
+    echo "Skipping vault-base upgrade (vault is locked or vault-base not initialized)."
+  fi
+
+  if command -v container >/dev/null 2>&1; then
+    echo "Rebuilding ai-ephemeral microVM image..."
+    container build --no-cache -t ai-ephemeral "$REPO_ROOT/docker"
+    container builder stop >/dev/null 2>&1 || true
+    echo "ai-ephemeral rebuilt cleanly."
+  fi
+}
+
+cmd_ls() {
+  if [[ ! -d "$AI_VAULT_VOL" ]]; then
+    echo "AI Vault is currently locked ($AI_VAULT_VOL not mounted)."
+    return 0
+  fi
+  if [[ ! -d "$AI_VAULT_LIMA" ]]; then
+    echo "AI Vault is unlocked, but no Lima VMs exist yet."
+    return 0
+  fi
+  printf "%-22s %-10s %-5s %-7s %-7s %s\n" "INSTANCE" "STATUS" "CPUS" "MEM" "DISK" "MOUNT"
+  LIMA_HOME="$AI_VAULT_LIMA" limactl list --json 2>/dev/null | jq -r '
+    [
+      .name,
+      .status,
+      ((.cpus // 0) | tostring),
+      (((.memory // 0) / 1073741824 | floor | tostring) + "G"),
+      (((.disk // 0) / 1073741824 | floor | tostring) + "G"),
+      (.config.mounts[0].location // "none (copy/template)")
+    ] | @tsv
+  ' | while IFS=$'\t' read -r name st cpus mem disk mnt; do
+    printf "%-22s %-10s %-5s %-7s %-7s %s\n" "$name" "$st" "$cpus" "$mem" "$disk" "$mnt"
+  done
+}
+
+cmd_container_net() {
+  if command -v container >/dev/null 2>&1; then
+    local info
+    info="$(container network inspect default 2>/dev/null || true)"
+    if [[ -n "$info" ]]; then
+      local gw subnet
+      gw="$(printf '%s' "$info" | jq -r '.[0].status.ipv4Gateway // empty' 2>/dev/null || true)"
+      subnet="$(printf '%s' "$info" | jq -r '.[0].status.ipv4Subnet // empty' 2>/dev/null || true)"
+      if [[ -n "$gw" && -n "$subnet" ]]; then
+        printf "%s %s\n" "$gw" "$subnet"
+        return 0
+      fi
+    fi
+  fi
+  printf "192.168.64.1 192.168.64.0/24\n"
+}
+
+main() {
+  local cmd="${1:-help}"
+  shift || true
+  case "$cmd" in
+    keys)            cmd_keys "$@" ;;
+    vm-name)         cmd_vm_name "$@" ;;
+    git-fingerprint) cmd_git_fingerprint "$@" ;;
+    init-base)       cmd_init_base "$@" ;;
+    upgrade)         cmd_upgrade "$@" ;;
+    ls)              cmd_ls "$@" ;;
+    container-net)   cmd_container_net "$@" ;;
+    *)
+      cat <<EOF
+ai-sandbox helper CLI (part of ai-vault)
+
+Subcommands:
+  keys <list|set|rm> [provider]   Manage macOS Keychain API keys for ai-proxy
+  vm-name <dir>                   Compute per-project Lima VM instance name
+  git-fingerprint <dir>           Compute SHA-256 fingerprint of .git/config & .git/hooks
+  init-base                       Create golden 'vault-base' VM with Rosetta & OpenCode v2
+  upgrade                         Upgrade OpenCode v2 in vault-base and rebuild ai-ephemeral
+  ls                              List all VMs inside the encrypted AI Vault
+  container-net                   Print Apple container default gateway & subnet
+EOF
+      ;;
+  esac
+}
+
+main "$@"

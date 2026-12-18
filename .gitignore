@@ -1,0 +1,9 @@
+.DS_Store
+*.sparsebundle
+*.asif
+.vault-pull-*
+*.log
+__pycache__/
+*.pyc
+.env
+.env.*

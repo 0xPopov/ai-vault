@@ -1,0 +1,616 @@
+#!/usr/bin/env python3
+"""
+ai-proxy: Host-side credential-injecting reverse proxy for ai-vault.
+
+Keeps raw cloud API keys strictly on the macOS host (loaded from macOS Keychain
+or host environment). Guests (Lima VMs / Apple container microVMs) only ever
+receive an ephemeral per-session capability token and can only invoke strictly
+allowlisted inference routes.
+
+Zero external dependencies (Python 3 standard library only).
+"""
+
+import argparse
+import errno
+import hmac
+import http.client
+import http.server
+import ipaddress
+import json
+import os
+import re
+import signal
+import ssl
+import subprocess
+import sys
+import urllib.parse
+from dataclasses import dataclass
+from typing import Callable, Dict, List, Optional, Tuple
+
+
+@dataclass(frozen=True)
+class ProviderSpec:
+    name: str
+    env_var: str
+    upstream_host: str
+    upstream_port: int
+    use_tls: bool
+    path_prefix: str
+    auth_header: str
+    auth_prefix: str
+    allowed_routes: Tuple[Tuple[str, re.Pattern], ...]
+
+
+PROVIDERS: Dict[str, ProviderSpec] = {
+    "anthropic": ProviderSpec(
+        name="anthropic",
+        env_var="ANTHROPIC_API_KEY",
+        upstream_host="api.anthropic.com",
+        upstream_port=443,
+        use_tls=True,
+        path_prefix="",
+        auth_header="x-api-key",
+        auth_prefix="",
+        allowed_routes=(
+            ("POST", re.compile(r"^/v1/messages$")),
+            ("POST", re.compile(r"^/v1/messages/count_tokens$")),
+        ),
+    ),
+    "openai": ProviderSpec(
+        name="openai",
+        env_var="OPENAI_API_KEY",
+        upstream_host="api.openai.com",
+        upstream_port=443,
+        use_tls=True,
+        path_prefix="",
+        auth_header="Authorization",
+        auth_prefix="Bearer ",
+        allowed_routes=(
+            ("POST", re.compile(r"^/v1/responses$")),
+            ("POST", re.compile(r"^/v1/chat/completions$")),
+        ),
+    ),
+    "gemini": ProviderSpec(
+        name="gemini",
+        env_var="GEMINI_API_KEY",
+        upstream_host="generativelanguage.googleapis.com",
+        upstream_port=443,
+        use_tls=True,
+        path_prefix="",
+        auth_header="x-goog-api-key",
+        auth_prefix="",
+        allowed_routes=(
+            (
+                "POST",
+                re.compile(
+                    r"^/v1beta/models/[A-Za-z0-9._-]+:(generateContent|streamGenerateContent)$"
+                ),
+            ),
+        ),
+    ),
+    "openrouter": ProviderSpec(
+        name="openrouter",
+        env_var="OPENROUTER_API_KEY",
+        upstream_host="openrouter.ai",
+        upstream_port=443,
+        use_tls=True,
+        path_prefix="/api",
+        auth_header="Authorization",
+        auth_prefix="Bearer ",
+        allowed_routes=(
+            ("POST", re.compile(r"^/v1/chat/completions$")),
+            ("POST", re.compile(r"^/v1/responses$")),
+        ),
+    ),
+}
+
+HOP_BY_HOP_HEADERS = frozenset(
+    {
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailers",
+        "transfer-encoding",
+        "upgrade",
+    }
+)
+
+STRIP_CLIENT_AUTH_HEADERS = frozenset(
+    {
+        "authorization",
+        "x-api-key",
+        "x-goog-api-key",
+        "host",
+    }
+)
+
+
+def load_keychain_secret(env_var: str) -> Optional[str]:
+    """Read a secret from host env (if set) or macOS Keychain (ai-sandbox:<VAR>)."""
+    override_env = os.environ.get(f"AI_PROXY_KEY_{env_var}")
+    if override_env:
+        return override_env.strip()
+    direct_env = os.environ.get(env_var)
+    if direct_env:
+        return direct_env.strip()
+    user = os.environ.get("USER", "")
+    if not user or sys.platform != "darwin":
+        return None
+    try:
+        res = subprocess.run(
+            [
+                "/usr/bin/security",
+                "find-generic-password",
+                "-a",
+                user,
+                "-s",
+                f"ai-sandbox:{env_var}",
+                "-w",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if res.returncode == 0:
+            val = res.stdout.strip()
+            if val:
+                return val
+    except Exception:
+        pass
+    return None
+
+
+def parse_upstream_override(spec_str: str) -> Tuple[str, str, int, bool]:
+    """Parse 'provider=http://host:port' for local testing."""
+    if "=" not in spec_str:
+        raise ValueError(f"Invalid --upstream-override: {spec_str}")
+    prov, url = spec_str.split("=", 1)
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"Invalid override URL: {url}")
+    use_tls = parsed.scheme == "https"
+    port = parsed.port or (443 if use_tls else 80)
+    return prov, parsed.hostname, port, use_tls
+
+
+def has_path_traversal(raw_path: str) -> bool:
+    lower = raw_path.lower()
+    if "%2e" in lower or "%2f" in lower or "%5c" in lower or "\\" in raw_path:
+        return True
+    if "//" in raw_path:
+        return True
+    segments = raw_path.split("/")
+    return any(seg in (".", "..") for seg in segments if seg)
+
+
+class ProxyServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(
+        self,
+        server_address: Tuple[str, int],
+        cap_token: str,
+        secrets: Dict[str, str],
+        overrides: Dict[str, Tuple[str, int, bool]],
+        allow_networks: List[ipaddress._BaseNetwork],
+        verbose: bool = False,
+    ):
+        self.cap_token = cap_token
+        self.secrets = secrets
+        self.overrides = overrides
+        self.allow_networks = allow_networks
+        self.verbose = verbose
+        self.ssl_context = ssl.create_default_context()
+        super().__init__(server_address, ProxyHandler)
+
+    def verify_request(self, request, client_address) -> bool:
+        if not self.allow_networks:
+            return True
+        try:
+            addr = ipaddress.ip_address(client_address[0])
+            return any(addr in net for net in self.allow_networks)
+        except ValueError:
+            return False
+
+
+class ProxyHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt: str, *args) -> None:
+        if getattr(self.server, "verbose", False):
+            sys.stderr.write(f"[ai-proxy] {self.address_string()} - {fmt % args}\n")
+
+    def _send_json(self, code: int, payload: dict) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _extract_client_token(
+        self, query_params: List[Tuple[str, str]]
+    ) -> Tuple[Optional[str], List[Tuple[str, str]]]:
+        """Extract capability token from headers or Gemini ?key= query param."""
+        filtered_query: List[Tuple[str, str]] = []
+        query_token: Optional[str] = None
+        for k, v in query_params:
+            if k == "key":
+                query_token = v
+            else:
+                filtered_query.append((k, v))
+
+        x_api_key = self.headers.get("x-api-key")
+        if x_api_key:
+            return x_api_key.strip(), filtered_query
+
+        x_goog_key = self.headers.get("x-goog-api-key")
+        if x_goog_key:
+            return x_goog_key.strip(), filtered_query
+
+        auth = self.headers.get("Authorization")
+        if auth:
+            parts = auth.strip().split(None, 1)
+            if len(parts) == 2 and parts[0].lower() == "bearer":
+                return parts[1].strip(), filtered_query
+            return auth.strip(), filtered_query
+
+        return query_token, filtered_query
+
+    def _read_request_body(self) -> bytes:
+        te = (self.headers.get("Transfer-Encoding") or "").lower()
+        if "chunked" in te:
+            chunks: List[bytes] = []
+            while True:
+                line = self.rfile.readline()
+                if not line:
+                    break
+                size_str = line.split(b";", 1)[0].strip()
+                if not size_str:
+                    break
+                chunk_size = int(size_str, 16)
+                if chunk_size == 0:
+                    # consume trailing CRLF
+                    self.rfile.readline()
+                    break
+                data = self.rfile.read(chunk_size)
+                chunks.append(data)
+                self.rfile.read(2)  # trailing CRLF
+            return b"".join(chunks)
+
+        cl = self.headers.get("Content-Length")
+        if cl:
+            length = int(cl)
+            if length > 0:
+                return self.rfile.read(length)
+        return b""
+
+    def _handle(self, method: str) -> None:
+        server: ProxyServer = self.server  # type: ignore[assignment]
+
+        parsed = urllib.parse.urlsplit(self.path)
+        raw_path = parsed.path
+        query_params = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+
+        client_token, filtered_query = self._extract_client_token(query_params)
+        if not client_token or not hmac.compare_digest(client_token, server.cap_token):
+            self._send_json(401, {"error": "unauthorized"})
+            return
+
+        if method == "GET" and raw_path == "/_health":
+            self._send_json(
+                200,
+                {"status": "ok", "providers": sorted(server.secrets.keys())},
+            )
+            return
+
+        if has_path_traversal(raw_path):
+            self._send_json(403, {"error": "route_not_allowed"})
+            return
+
+        parts = raw_path.lstrip("/").split("/", 1)
+        if len(parts) != 2:
+            self._send_json(403, {"error": "route_not_allowed"})
+            return
+
+        prov_name, sub_path = parts[0], "/" + parts[1]
+        spec = PROVIDERS.get(prov_name)
+        if spec is None:
+            self._send_json(403, {"error": "unknown_provider"})
+            return
+
+        secret = server.secrets.get(prov_name)
+        if not secret:
+            self._send_json(503, {"error": f"provider_not_configured:{prov_name}"})
+            return
+
+        # Default-deny route allowlist
+        allowed = any(
+            m == method and pattern.match(sub_path)
+            for m, pattern in spec.allowed_routes
+        )
+        if not allowed:
+            self._send_json(
+                403,
+                {
+                    "error": "route_not_allowed",
+                    "provider": prov_name,
+                    "method": method,
+                    "path": sub_path,
+                },
+            )
+            return
+
+        body = self._read_request_body()
+
+        upstream_host = spec.upstream_host
+        upstream_port = spec.upstream_port
+        use_tls = spec.use_tls
+        if prov_name in server.overrides:
+            upstream_host, upstream_port, use_tls = server.overrides[prov_name]
+
+        upstream_path = spec.path_prefix + sub_path
+        if filtered_query:
+            upstream_path += "?" + urllib.parse.urlencode(filtered_query)
+
+        # Build clean upstream headers (strip guest auth + hop-by-hop)
+        fwd_headers: Dict[str, str] = {}
+        conn_hdr = self.headers.get("Connection", "")
+        conn_tokens = {t.strip().lower() for t in conn_hdr.split(",") if t.strip()}
+        for k, v in self.headers.items():
+            kl = k.lower()
+            if kl in HOP_BY_HOP_HEADERS or kl in STRIP_CLIENT_AUTH_HEADERS or kl in conn_tokens:
+                continue
+            if kl == "content-length":
+                continue
+            fwd_headers[k] = v
+
+        fwd_headers["Host"] = (
+            upstream_host
+            if (use_tls and upstream_port == 443) or (not use_tls and upstream_port == 80)
+            else f"{upstream_host}:{upstream_port}"
+        )
+        fwd_headers["Content-Length"] = str(len(body))
+        fwd_headers[spec.auth_header] = f"{spec.auth_prefix}{secret}"
+        fwd_headers["Connection"] = "close"
+
+        conn: Optional[http.client.HTTPConnection] = None
+        try:
+            if use_tls:
+                conn = http.client.HTTPSConnection(
+                    upstream_host,
+                    upstream_port,
+                    timeout=300,
+                    context=server.ssl_context,
+                )
+            else:
+                conn = http.client.HTTPConnection(
+                    upstream_host,
+                    upstream_port,
+                    timeout=300,
+                )
+
+            conn.request(method, upstream_path, body=body, headers=fwd_headers)
+            resp = conn.getresponse()
+
+            self.send_response(resp.status, resp.reason)
+            resp_conn_hdr = resp.getheader("Connection", "")
+            resp_conn_tokens = {
+                t.strip().lower() for t in resp_conn_hdr.split(",") if t.strip()
+            }
+            has_content_length = False
+            for k, v in resp.getheaders():
+                kl = k.lower()
+                if kl in HOP_BY_HOP_HEADERS or kl in resp_conn_tokens:
+                    continue
+                if kl == "content-length":
+                    has_content_length = True
+                self.send_header(k, v)
+
+            use_chunked = not has_content_length
+            if use_chunked:
+                self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+            # Stream response immediately (critical for SSE token streaming)
+            while True:
+                chunk = resp.read1(8192) if hasattr(resp, "read1") else resp.read(8192)
+                if not chunk:
+                    break
+                if use_chunked:
+                    self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii"))
+                    self.wfile.write(chunk)
+                    self.wfile.write(b"\r\n")
+                else:
+                    self.wfile.write(chunk)
+                self.wfile.flush()
+
+            if use_chunked:
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+
+        except BrokenPipeError:
+            pass
+        except Exception as exc:
+            try:
+                self._send_json(502, {"error": "upstream_error", "detail": str(exc)})
+            except Exception:
+                pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            self.close_connection = True
+
+    def do_GET(self) -> None:
+        self._handle("GET")
+
+    def do_POST(self) -> None:
+        self._handle("POST")
+
+    def do_PUT(self) -> None:
+        self._handle("PUT")
+
+    def do_DELETE(self) -> None:
+        self._handle("DELETE")
+
+    def do_PATCH(self) -> None:
+        self._handle("PATCH")
+
+    def do_HEAD(self) -> None:
+        self._handle("HEAD")
+
+    def do_OPTIONS(self) -> None:
+        self._handle("OPTIONS")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Host-side credential-injecting reverse proxy for ai-vault."
+    )
+    parser.add_argument(
+        "--bind",
+        default="127.0.0.1",
+        help="Host IP to bind (default: 127.0.0.1; use 192.168.64.1 for Apple container)",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=0,
+        help="Port to bind (default: 0 for ephemeral free port)",
+    )
+    parser.add_argument(
+        "--token-env",
+        default="AI_PROXY_CAP_TOKEN",
+        help="Environment variable containing the per-session capability token",
+    )
+    parser.add_argument(
+        "--ready-file",
+        default="",
+        help="Write JSON readiness info (host, port, providers) to this 0600 file once listening",
+    )
+    parser.add_argument(
+        "--upstream-override",
+        action="append",
+        default=[],
+        help="Override upstream for testing: provider=http://127.0.0.1:PORT",
+    )
+    parser.add_argument(
+        "--allow-cidr",
+        action="append",
+        default=[],
+        help="Restrict accepted client source IPs to these CIDRs (loopback always allowed when set)",
+    )
+    parser.add_argument(
+        "--fallback-bind-any",
+        action="store_true",
+        help="If --bind IP is not yet assigned (e.g. dynamic vmnet bridge), bind 0.0.0.0 with --allow-cidr enforced",
+    )
+    parser.add_argument("--verbose", action="store_true", help="Log requests to stderr")
+    args = parser.parse_args()
+
+    cap_token = os.environ.get(args.token_env, "").strip()
+    if not cap_token or len(cap_token) < 16:
+        sys.stderr.write(
+            f"[ai-proxy] Error: {args.token_env} must be set to a >=16-char token.\n"
+        )
+        return 1
+
+    allow_networks: List[ipaddress._BaseNetwork] = []
+    if args.allow_cidr:
+        allow_networks.append(ipaddress.ip_network("127.0.0.0/8"))
+        allow_networks.append(ipaddress.ip_network("::1/128"))
+        for cidr in args.allow_cidr:
+            allow_networks.append(ipaddress.ip_network(cidr, strict=False))
+
+    overrides: Dict[str, Tuple[str, int, bool]] = {}
+    for item in args.upstream_override:
+        prov, host, port, use_tls = parse_upstream_override(item)
+        overrides[prov] = (host, port, use_tls)
+
+    secrets: Dict[str, str] = {}
+    for prov_name, spec in PROVIDERS.items():
+        val = load_keychain_secret(spec.env_var)
+        if val:
+            secrets[prov_name] = val
+
+    try:
+        server = ProxyServer(
+            (args.bind, args.port),
+            cap_token=cap_token,
+            secrets=secrets,
+            overrides=overrides,
+            allow_networks=allow_networks,
+            verbose=args.verbose,
+        )
+    except OSError as exc:
+        if args.fallback_bind_any and exc.errno == errno.EADDRNOTAVAIL:
+            if not allow_networks:
+                sys.stderr.write(
+                    "[ai-proxy] Refusing --fallback-bind-any without --allow-cidr.\n"
+                )
+                return 1
+            server = ProxyServer(
+                ("0.0.0.0", args.port),
+                cap_token=cap_token,
+                secrets=secrets,
+                overrides=overrides,
+                allow_networks=allow_networks,
+                verbose=args.verbose,
+            )
+        else:
+            raise
+    bound_host, bound_port = server.server_address[:2]
+
+    if args.ready_file:
+        tmp_path = f"{args.ready_file}.tmp.{os.getpid()}"
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "host": bound_host,
+                    "port": bound_port,
+                    "providers": sorted(secrets.keys()),
+                },
+                fh,
+            )
+        os.replace(tmp_path, args.ready_file)
+    else:
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "host": bound_host,
+                    "port": bound_port,
+                    "providers": sorted(secrets.keys()),
+                }
+            )
+            + "\n"
+        )
+        sys.stdout.flush()
+
+    def _shutdown(signum, _frame):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+
+    try:
+        server.serve_forever(poll_interval=0.2)
+    except (KeyboardInterrupt, SystemExit):
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

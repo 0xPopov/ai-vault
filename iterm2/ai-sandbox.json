@@ -1,0 +1,116 @@
+{
+  "Profiles": [
+    {
+      "Name": "AI Vault",
+      "Guid": "A1B2C3D4-5E6F-4A7B-8C9D-0E1F2A3B4C5D",
+      "Dynamic Profile Parent Name": "Default",
+      "Badge Text": "VAULT VM",
+      "Badge Max Width": 0.14,
+      "Badge Max Height": 0.035,
+      "Badge Top Margin": 6,
+      "Badge Right Margin": 10,
+      "Badge Color": {
+        "Red Component": 0.25,
+        "Green Component": 0.48,
+        "Blue Component": 0.65,
+        "Alpha Component": 0.45,
+        "Color Space": "sRGB"
+      },
+      "Badge Color (Dark)": {
+        "Red Component": 0.45,
+        "Green Component": 0.72,
+        "Blue Component": 0.90,
+        "Alpha Component": 0.42,
+        "Color Space": "sRGB"
+      },
+      "Badge Color (Light)": {
+        "Red Component": 0.20,
+        "Green Component": 0.42,
+        "Blue Component": 0.60,
+        "Alpha Component": 0.45,
+        "Color Space": "sRGB"
+      },
+      "Custom Command": "Yes",
+      "Command": "/bin/zsh -ic 'vault'",
+      "Custom Directory": "Recycle",
+      "Use Separate Colors for Light and Dark Mode": true,
+      "Background Color": {
+        "Red Component": 0.94,
+        "Green Component": 0.965,
+        "Blue Component": 0.985,
+        "Alpha Component": 1.0,
+        "Color Space": "sRGB"
+      },
+      "Background Color (Light)": {
+        "Red Component": 0.94,
+        "Green Component": 0.965,
+        "Blue Component": 0.985,
+        "Alpha Component": 1.0,
+        "Color Space": "sRGB"
+      },
+      "Background Color (Dark)": {
+        "Red Component": 0.06,
+        "Green Component": 0.11,
+        "Blue Component": 0.145,
+        "Alpha Component": 1.0,
+        "Color Space": "sRGB"
+      }
+    },
+    {
+      "Name": "AI Ephemeral",
+      "Guid": "F6E5D4C3-B2A1-4D5E-9F8A-7B6C5D4E3F2A",
+      "Dynamic Profile Parent Name": "Default",
+      "Badge Text": "EPHEMERAL",
+      "Badge Max Width": 0.14,
+      "Badge Max Height": 0.035,
+      "Badge Top Margin": 6,
+      "Badge Right Margin": 10,
+      "Badge Color": {
+        "Red Component": 0.55,
+        "Green Component": 0.35,
+        "Blue Component": 0.68,
+        "Alpha Component": 0.45,
+        "Color Space": "sRGB"
+      },
+      "Badge Color (Dark)": {
+        "Red Component": 0.75,
+        "Green Component": 0.55,
+        "Blue Component": 0.88,
+        "Alpha Component": 0.42,
+        "Color Space": "sRGB"
+      },
+      "Badge Color (Light)": {
+        "Red Component": 0.50,
+        "Green Component": 0.30,
+        "Blue Component": 0.65,
+        "Alpha Component": 0.45,
+        "Color Space": "sRGB"
+      },
+      "Custom Command": "Yes",
+      "Command": "/bin/zsh -ic 'ai-tmp'",
+      "Custom Directory": "Recycle",
+      "Use Separate Colors for Light and Dark Mode": true,
+      "Background Color": {
+        "Red Component": 0.97,
+        "Green Component": 0.945,
+        "Blue Component": 0.985,
+        "Alpha Component": 1.0,
+        "Color Space": "sRGB"
+      },
+      "Background Color (Light)": {
+        "Red Component": 0.97,
+        "Green Component": 0.945,
+        "Blue Component": 0.985,
+        "Alpha Component": 1.0,
+        "Color Space": "sRGB"
+      },
+      "Background Color (Dark)": {
+        "Red Component": 0.115,
+        "Green Component": 0.085,
+        "Blue Component": 0.135,
+        "Alpha Component": 1.0,
+        "Color Space": "sRGB"
+      }
+    }
+  ]
+}
