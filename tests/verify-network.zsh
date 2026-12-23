@@ -59,7 +59,7 @@ case "$1 $2" in
     loopback=true
     if test -f hardened; then loopback=false; fi
     jq -n --argjson enabled "$loopback" --arg dir "$PWD" '
-      .config.vmType="vz" | .config.networkOpts.hostLoopback=$enabled |
+      .config.os="Linux" | .config.vmType="vz" | .config.networkOpts.hostLoopback=$enabled |
       .config.mounts=[{location:$dir}]' ;;
   *)
     echo "$*" >> calls

@@ -150,6 +150,80 @@ Run the automated security & isolation test suite:
 
 See [docs/architecture.md](docs/architecture.md) for the full threat model, trust zones, and proxy route allowlist.
 
+### Experimental macOS guests on Apple Silicon
+
+Linux remains the default (`vault --os linux`). For macOS, plan for a visible
+VM window, a 32 GiB host and roughly 300 GiB of vault capacity. These are
+planning estimates. Prefer one running macOS VM at a time, never more than two.
+The candidate uses 4 CPUs, 16 GiB of memory and a 120 GiB disk. Check free space
+first. Lima enforces socket path length limits, so use short vault paths.
+
+1. Unlock the vault and run `vault-init-base --os macos`. The first call
+   starts `vault-base-macos` from Lima’s template for the host major version.
+2. In the guest, install Xcode, complete first launch, select Xcode as the
+   developer directory, install an iOS Simulator runtime, Codex and Claude.
+   Configure the CLI paths in `~/.zprofile`. Keep the base free of accounts,
+   credentials, signing identities, projects and existing `~/workspace`.
+   For an offline transfer, copy the complete signed app bundles over SSH.
+   If Codex comes from CodexCLI.app, link its executable into your PATH and
+   include `codex-code-mode-host` and `rg` from the same distribution in
+   `~/.local/bin`. In our test with codex-cli 0.180.0-alpha.5, a copy of only the
+   executable failed signature verification, and a project VM without the
+   two helpers reported success without editing files. Other Codex
+   distributions may use a different layout.
+   For Xcode in `~/Applications`, run
+   `sudo xcode-select --switch "$HOME/Applications/Xcode.app/Contents/Developer"`.
+   Review the license with `sudo xcodebuild -license` and accept only if you
+   agree. Then run `sudo xcodebuild -runFirstLaunch`.
+   For a local iOS Simulator runtime image, run
+   `xcrun simctl runtime add "$HOME/ios.dmg"` in the guest and confirm the
+   iOS version appears in `xcrun simctl list runtimes available`.
+3. Check manually for iCloud and other logins. Run `vault-init-base --os macos`
+   again to check tools, known credentials and signing identities, stop the
+   base and mark it ready. The Claude check looks for the Keychain service
+   `Claude Code-credentials` visible to the guest SSH session. Manually check
+   all accounts even when the automated checks pass. Repeat to recheck. `vault-upgrade` skips macOS.
+
+From a project directory, use the following commands. macOS always uses copy
+mode in the guest’s home directory. Shared mode and `--rebind` are rejected.
+Use the same `--name` for entry and pull if overriding the project VM name.
+
+```sh
+vault --os macos --no-proxy
+vault --os macos --no-proxy codex
+vault --os macos --no-proxy claude
+vault-pull --os macos
+vault-pull --apply <reviewed-directory>
+vault --os macos --refresh-copy --no-proxy
+vault-stop --os macos
+```
+
+The two CLIs share one guest account and workspace. Use one writer, one
+read-only reviewer, separate Xcode derived-data paths and at most two review
+rounds. Subscription login belongs only in a project VM with `--no-proxy`.
+In one trial, both CLIs worked in a project VM after subscription sign-in.
+Claude over SSH needed the guest login Keychain unlocked. Both CLIs answered
+short requests in fresh SSH sessions. If Claude reports no login after a
+successful browser sign-in, open the guest desktop and unlock the login
+Keychain in the guest terminal with `security unlock-keychain`, then check
+`claude auth status` again. In a fresh project clone, both CLIs retained
+their sign-in across a VM restart without a desktop login; Claude required
+the guest login Keychain to be unlocked again.
+
+For local execution, sign ad hoc in the project VM or use a self-signed
+certificate there if necessary. Keep Apple accounts and production identities
+out of the VM. Return the signed app under `release/` because root `build/` and
+`dist/` are excluded. Review all changes before applying. Verify the returned
+bundle with `codesign --verify --deep --strict release/MyApp.app`. A valid ad-hoc
+signature does not establish trust in the program. No publishing step is needed.
+
+When replacing an existing app, plain `--apply` keeps files missing from the
+new build, even inside the bundle. These leftovers can break signature
+verification. Review **every** `*deleting` line first. If all deletions are
+intended, run `vault-pull --apply --delete <dir>` and then
+`codesign --verify --deep --strict release/MyApp.app`.
+**Deletion applies to the whole project**, including files outside the app.
+
 ### Persistent copy workspace
 
 Use `vault --copy` or `oc --copy` to reconnect without exposing the host folder.

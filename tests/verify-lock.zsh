@@ -35,12 +35,12 @@ print 'PASS: lock refuses enumeration/stop/state failures; ejects after verified
 integer second_stopped=0
 limactl() {
   if [[ "$1 $2" == 'list -q' ]]; then
-    print -l broken-vm running-vm
+    print -l p-broken m-running
   elif [[ "$1" == list ]]; then
-    if [[ "$4" == broken-vm ]]; then print Broken
+    if [[ "$4" == p-broken ]]; then print Broken
     elif (( second_stopped )); then print Stopped
     else print Running; fi
-  elif [[ "$1" == stop && "$2" == running-vm ]]; then
+  elif [[ "$1" == stop && "$2" == m-running ]]; then
     second_stopped=1
   else return 1; fi
 }

@@ -49,6 +49,8 @@ _ai_vault_rsync() {
   fi
   command "$AI_VAULT_RSYNC" "${args[@]}"
 }
+mock_linux() { print '{"config":{"os":"Linux"}}'; }
+limactl() { mock_linux; }
 cd "$tmp/host"
 # Crucial: the host changed BEFORE pull, long after initial copy.
 print host-edited-after-copy > file
@@ -91,6 +93,7 @@ vault-pull --apply "$tmp/stage"
 [[ "$(cat .vaultignore)" == local-only ]]
 # Baseline advanced, so a second pull/apply remains usable without host Git commits.
 _ai_vault_ensure_unlocked() { return 0; }
+limactl() { mock_linux; }
 vault-pull --name test-vm "$tmp/stage2"
 fail_baseline=1
 before_generation=$(cat "$state/.copy-generation")

@@ -62,7 +62,15 @@ _ai_vault_check_safe_dir() {
 }
 
 # Validate explicit VM names (<=23 chars keeps Lima socket path under macOS 104-byte limit)
+_ai_vault_is_base() {
+  [[ "$1" == vault-base || "$1" == vault-base-macos ]]
+}
+
 _ai_vault_validate_name() {
+  if _ai_vault_is_base "$1"; then
+    echo "Golden template '$1' cannot be used as a project VM." >&2
+    return 1
+  fi
   local name="$1"
   if [[ ! "$name" =~ '^[a-z0-9][a-z0-9-]{0,22}$' ]]; then
     echo "Invalid VM name '$name'. Use 1-23 lowercase alphanumeric/hyphen chars." >&2
@@ -119,6 +127,32 @@ _ai_proxy_build_env_pairs() {
     esac
   done
   printf '%s\n' "${pairs[@]}"
+}
+
+_ai_vault_os() {
+  [[ ${1:-} == linux || ${1:-} == macos ]] || { echo "--os requires linux or macos." >&2; return 1; }
+}
+
+_ai_vault_project() {
+  local name
+  name=$("$AI_VAULT_HOME/bin/ai-sandbox" vm-name "${PWD:A}") || return 1
+  [[ "$1" != macos ]] || name="m-${name#p-}"
+  print -r -- "$name"
+}
+
+_ai_vault_workspace() {
+  local config="${3:-}" work
+  [[ -n $config ]] || config=$(LIMA_HOME="$AI_VAULT_LIMA" limactl list --json "$1") || return 1
+  work=$(jq -er --arg os "$2" '.config |
+    if $os=="linux" and .os=="Linux" then "/workspace"
+    elif $os=="macos" and .os=="Darwin" and .plain==true and (.mounts==null or .mounts==[])
+      and (.user.home | test("^/Users/[^/[:cntrl:]]+$") and (endswith("/..")|not) and (endswith("/.")|not))
+    then .user.home + "/workspace"
+    else error("Guest OS, home or mount configuration mismatch") end' <<<"$config") || return 1
+  if [[ $2 == macos && -e "$AI_VAULT_LIMA/$1/.copy-source" ]]; then
+    [[ $(cat "$AI_VAULT_LIMA/$1/.copy-workspace") == "$work" ]] || { echo "Guest workspace changed." >&2; return 1; }
+  fi
+  print -r -- "$work"
 }
 
 # Never silently run an existing VM with the old loopback-access default.
@@ -226,7 +260,7 @@ _ai_vault_check_host_base() {
 # Serialize initial copies on the host; never merge over an existing workspace.
 _ai_vault_copy_workspace() {
   AI_VAULT_RSYNC="${AI_VAULT_RSYNC:-}" "$AI_VAULT_HOME/bin/ai-sandbox" check-rsync || return 1
-  local vm="$1" source_dir="$2" refresh="${3:-0}"
+  local vm="$1" source_dir="$2" refresh="${3:-0}" workspace="${4:-/workspace}"
   local state="$AI_VAULT_LIMA/$vm" lock="$AI_VAULT_LIMA/$vm/.copy-lock"
   local marker="$state/.copy-source" baseline_pending="" reply
   mkdir "$lock" 2>/dev/null || {
@@ -239,7 +273,7 @@ _ai_vault_copy_workspace() {
         echo "Workspace belongs to another project; use a different --name." >&2
         return 1
       }
-      echo "Reusing $vm:/workspace; host files are not copied again."
+      echo "Reusing $vm:$workspace; host files are not copied again."
       return 0
     fi
     (cd "$source_dir" && vault-copy-excludes --count) || return 1
@@ -249,6 +283,8 @@ _ai_vault_copy_workspace() {
     copy_filters=("${reply[@]}")
     _ai_vault_rsync -rlp --prune-empty-dirs --safe-links --exclude='.git' --exclude='.[gG][iI][tT]' "${copy_filters[@]}" \
       "$source_dir/" "$baseline_pending/" || return 1
+    local elevate=""
+    [[ "$workspace" != /workspace ]] || elevate=sudo
     if (( refresh )); then
       [[ -t 0 ]] || { echo "--refresh-copy requires interactive confirmation." >&2; return 1; }
       read -r 'reply?Stop agents first. Archive the guest workspace and replace it from the host? Type REPLACE: '
@@ -256,25 +292,25 @@ _ai_vault_copy_workspace() {
       # Keep the entire old workspace, including unpulled files, in the guest.
       LIMA_HOME="$AI_VAULT_LIMA" limactl shell "$vm" bash -lc '
         set -e
-        if [ -e /workspace ] || [ -L /workspace ]; then
-          backup=$(sudo mktemp -d /workspace-backup.XXXXXX)
-          sudo mv /workspace "$backup/workspace"
+        if [ -e "$1" ] || [ -L "$1" ]; then
+          backup=$(${2:-} mktemp -d "$1-backup.XXXXXX")
+          ${2:-} mv "$1" "$backup/workspace"
           echo "Previous workspace archived at $backup/workspace"
-        fi' || return 1
+        fi' _ "$workspace" "$elevate" || return 1
       rm -f "$marker" || return 1
     fi
     # Existing unmarked workspaces (legacy or interrupted copy) are never overwritten.
     LIMA_HOME="$AI_VAULT_LIMA" limactl shell "$vm" bash -lc '
       set -e
-      if [ -e /workspace ] || [ -L /workspace ]; then
+      if [ -e "$1" ] || [ -L "$1" ]; then
         echo "Existing uninitialized workspace: use --refresh-copy to archive it first." >&2
         exit 1
       fi
-      sudo mkdir /workspace
-      sudo chown "$(id -u):$(id -g)" /workspace' || return 1
+      ${2:-} mkdir "$1"
+      if [ -n "$2" ]; then "$2" chown "$(id -u):$(id -g)" "$1"; fi' _ "$workspace" "$elevate" || return 1
     _ai_vault_rsync -az --safe-links "${copy_filters[@]}" \
       -e "ssh -F \"$state/ssh.config\"" \
-      "$source_dir/" "lima-${vm}:/workspace/" || return 1
+      "$source_dir/" "lima-${vm}:$workspace/" || return 1
     _ai_vault_check_host_base "$source_dir" "$baseline_pending" || return 1
     python3 - "$baseline_pending" "$state/.copy-baseline" <<'PYBASE' || return 1
 from pathlib import Path
@@ -287,6 +323,7 @@ if target.exists():
 source.rename(target)
 PYBASE
     python3 "$AI_VAULT_HOME/bin/ai-vault-stage.py" rotate "$state" || return 1
+    if [[ $workspace != /workspace ]]; then print -r -- "$workspace" > "$state/.copy-workspace" || return 1; fi
     print -r -- "$source_dir" > "$marker" || return 1
   } always {
     if [[ -n "$baseline_pending" && -d "$baseline_pending" ]]; then
@@ -313,10 +350,11 @@ PYCLEAN
 vault() {
   local copy_mode=0 rebind=0 use_proxy=1 refresh_copy=0
   local mode="$AI_VAULT_MODE"
-  local custom_name=""
+  local custom_name="" os=linux base=vault-base pull_os=""
 
   while (( $# > 0 )); do
     case "$1" in
+      --os) _ai_vault_os "${2:-}" || return 1; os="$2"; shift 2 ;;
       --copy)     copy_mode=1; shift ;;
       --refresh-copy) copy_mode=1; refresh_copy=1; shift ;;
       --shared)   mode="shared"; shift ;;
@@ -336,6 +374,7 @@ vault() {
 Usage: vault [options] [command...]
 
 Options:
+  --os linux|macos Linux by default. Experimental macOS requires an isolated per-project copy.
   --copy           Initialize /workspace once; later entries preserve guest changes
   --refresh-copy   Confirm replacement; archives the entire old guest workspace first
   --name <name>    Use a specific VM instance name (run multiple agents on the same project)
@@ -362,47 +401,60 @@ EOF
     esac
   done
 
+  if [[ $os == macos ]]; then
+    [[ $mode == project && $rebind == 0 ]] || { echo "macOS forbids shared mode and --rebind." >&2; return 1; }
+    copy_mode=1
+    base=vault-base-macos
+    pull_os=" --os macos"
+  fi
   local target_dir="${PWD:A}"
+  [[ -z "$custom_name" ]] || _ai_vault_validate_name "$custom_name" || return 1
   _ai_vault_check_safe_dir "$target_dir" "AI Vault" || return 1
   _ai_vault_ensure_unlocked || return 1
 
   # Resolve VM instance name
   local vm_name
   if [[ -n "$custom_name" ]]; then
-    _ai_vault_validate_name "$custom_name" || return 1
     vm_name="$custom_name"
   elif [[ "$mode" == "shared" ]]; then
     vm_name="vault"
   else
-    vm_name="$("$AI_VAULT_HOME/bin/ai-sandbox" vm-name "$target_dir")"
+    vm_name=$(_ai_vault_project "$os") || return 1
   fi
 
   "$AI_VAULT_HOME/bin/ai-sandbox" check-lima || return 1
 
   # Clone from golden vault-base if instance does not exist yet
   if ! LIMA_HOME="$AI_VAULT_LIMA" limactl list -q 2>/dev/null | grep -qx "$vm_name"; then
-    if ! LIMA_HOME="$AI_VAULT_LIMA" limactl list -q 2>/dev/null | grep -qx "vault-base"; then
+    local -a clone_args=(--rosetta --cpus="$AI_VAULT_CPUS" --memory="$AI_VAULT_MEMORY")
+    if [[ $os == macos ]]; then
+      [[ -f "$AI_VAULT_LIMA/$base/.ready" ]] || { echo "Run vault-init-base --os macos first." >&2; return 1; }
+      _ai_vault_workspace "$base" "$os" >/dev/null || return 1
+      clone_args=()
+    elif ! LIMA_HOME="$AI_VAULT_LIMA" limactl list -q 2>/dev/null | grep -qx "vault-base"; then
       echo "Golden base VM 'vault-base' not found. Initializing it once..."
       "$AI_VAULT_HOME/bin/ai-sandbox" init-base || return 1
     fi
     # Ensure vault-base is stopped before cloning
     local base_status
-    base_status=$(LIMA_HOME="$AI_VAULT_LIMA" limactl list -f '{{.Status}}' vault-base 2>/dev/null)
+    base_status=$(LIMA_HOME="$AI_VAULT_LIMA" limactl list -f '{{.Status}}' "$base" 2>/dev/null) || return 1
+    if [[ $os == macos && $base_status != Stopped ]]; then echo 'Recheck the macOS base before cloning.' >&2; return 1; fi
     if [[ "$base_status" == "Running" ]]; then
       LIMA_HOME="$AI_VAULT_LIMA" limactl stop vault-base >/dev/null || return 1
     fi
-    echo "Cloning per-project VM '$vm_name' from vault-base (Rosetta enabled)..."
-    LIMA_HOME="$AI_VAULT_LIMA" limactl clone vault-base "$vm_name" \
-      --rosetta --cpus="$AI_VAULT_CPUS" --memory="$AI_VAULT_MEMORY" \
+    echo "Cloning per-project VM '$vm_name' from $base..."
+    LIMA_HOME="$AI_VAULT_LIMA" limactl clone "$base" "$vm_name" "${clone_args[@]}" \
       --mount-none --start=false >/dev/null || return 1
   fi
 
   # Check VM status & desired mount configuration
   local vm_status current_mount desired_mount
   vm_status=$(LIMA_HOME="$AI_VAULT_LIMA" limactl list -f '{{.Status}}' "$vm_name" 2>/dev/null)
+  local workspace config
+  config=$(LIMA_HOME="$AI_VAULT_LIMA" limactl list --json "$vm_name") || return 1
+  workspace=$(_ai_vault_workspace "$vm_name" "$os" "$config") || return 1
+  current_mount=$(jq -r '.config.mounts[0].location // empty' <<<"$config") || return 1
   _ai_vault_network_ready "$vm_name" "$vm_status" || return 1
-  current_mount=$(LIMA_HOME="$AI_VAULT_LIMA" limactl list --json "$vm_name" 2>/dev/null \
-    | jq -r '.config.mounts[0].location // empty' 2>/dev/null)
   if (( copy_mode )); then
     desired_mount=""
   else
@@ -442,8 +494,8 @@ EOF
   local workdir="$target_dir"
   local ssh_cfg="$AI_VAULT_LIMA/$vm_name/ssh.config"
   if (( copy_mode )); then
-    workdir="/workspace"
-    _ai_vault_copy_workspace "$vm_name" "$target_dir" "$refresh_copy" || return 1
+    workdir="$workspace"
+    _ai_vault_copy_workspace "$vm_name" "$target_dir" "$refresh_copy" "$workspace" || return 1
   fi
 
   # Snapshot .git/config & .git/hooks before live-mount session
@@ -496,6 +548,9 @@ EOF
   local prev_profile="${ITERM_PROFILE:-Default}"
   {
     _iterm_set_profile "AI Vault"
+    if [[ $os == macos ]]; then
+      if (( $# )); then set -- zsh -lc 'exec "$@"' _ "$@"; else set -- zsh -l; fi
+    fi
     if (( ${#guest_env_args[@]} > 0 )); then
       if (( $# == 0 )); then
         LIMA_HOME="$AI_VAULT_LIMA" limactl shell --workdir "$workdir" "$vm_name" \
@@ -515,7 +570,7 @@ EOF
 
     if (( copy_mode )); then
       echo ""
-      echo "Copy-mode session ended ($vm_name:/workspace). Run 'vault-pull' to inspect & pull changes (excluding .git/)."
+      echo "Copy-mode session ended ($vm_name:$workspace). Run 'vault-pull${pull_os}' to inspect & pull changes (excluding .git/)."
     elif [[ -n "$git_fp_before" ]]; then
       local git_fp_after
       git_fp_after="$("$AI_VAULT_HOME/bin/ai-sandbox" git-fingerprint "$target_dir")"
@@ -535,7 +590,9 @@ oc() {
     case "$1" in
       --copy|--refresh-copy|--shared|--project|--rebind|--no-proxy)
         vflags+=("$1"); shift ;;
-      --name)
+      --os=*) echo "Use oc --os macos or oc --os linux (with a space)." >&2; return 1 ;;
+      --os|--name)
+        [[ -n ${2:-} && $2 != -* ]] || { echo "oc $1 requires a value." >&2; return 1; }
         vflags+=("$1" "${2:-}"); shift 2 ;;
       *) break ;;
     esac
@@ -546,9 +603,10 @@ oc() {
 # Pull changes safely from copy-mode /workspace (excludes .git/ and rejects escaping symlinks)
 vault-pull() {
   AI_VAULT_RSYNC="${AI_VAULT_RSYNC:-}" "$AI_VAULT_HOME/bin/ai-sandbox" check-rsync || return 1
-  local apply=0 delete_files=0 mode="$AI_VAULT_MODE" custom_name="" dest_dir=""
+  local os=linux apply=0 delete_files=0 mode="$AI_VAULT_MODE" custom_name="" dest_dir=""
   while (( $# > 0 )); do
     case "$1" in
+      --os) _ai_vault_os "${2:-}" || return 1; os="$2"; shift 2 ;;
       --apply) apply=1; shift ;;
       --delete) delete_files=1; shift ;;
       --shared) mode="shared"; shift ;;
@@ -556,7 +614,7 @@ vault-pull() {
         [[ -n "${2:-}" ]] || { echo "--name requires a VM name." >&2; return 1; }
         custom_name="$2"; shift 2 ;;
       -h|--help)
-        echo "Usage: vault-pull [--name <vm>] [--shared] [new-stage-dir]"
+        echo "Usage: vault-pull [--os linux|macos] [--name <vm>] [--shared] [new-stage-dir]"
         echo "       vault-pull --apply [--delete] <reviewed-stage-dir>"
         return 0 ;;
       -*) echo "Unknown pull option: $1" >&2; return 1 ;;
@@ -565,6 +623,8 @@ vault-pull() {
         dest_dir="$1"; shift ;;
     esac
   done
+  [[ -z "$custom_name" ]] || _ai_vault_validate_name "$custom_name" || return 1
+  [[ $os != macos || $mode == project ]] || { echo "macOS does not support shared mode." >&2; return 1; }
   (( ! delete_files || apply )) || { echo "--delete requires --apply and a reviewed stage." >&2; return 1; }
   local target_dir="${PWD:A}"
   local -a reply copy_filters
@@ -603,13 +663,14 @@ vault-pull() {
   _ai_vault_ensure_unlocked || return 1
   local vm_name
   if [[ -n "$custom_name" ]]; then
-    _ai_vault_validate_name "$custom_name" || return 1
     vm_name="$custom_name"
   elif [[ "$mode" == shared ]]; then
     vm_name=vault
   else
-    vm_name="$("$AI_VAULT_HOME/bin/ai-sandbox" vm-name "$target_dir")" || return 1
+    vm_name=$(_ai_vault_project "$os") || return 1
   fi
+  local workspace
+  workspace=$(_ai_vault_workspace "$vm_name" "$os") || return 1
   local ssh_cfg="$AI_VAULT_LIMA/$vm_name/ssh.config"
   [[ -f "$ssh_cfg" ]] || { echo "No ssh.config for $vm_name." >&2; return 1; }
   local pull_dir
@@ -627,7 +688,7 @@ vault-pull() {
   mkdir "$pull_dir/files" || return 1
   _ai_vault_rsync -az "${copy_filters[@]}" \
     -e "ssh -F \"$ssh_cfg\"" \
-    "lima-${vm_name}:/workspace/" "$pull_dir/files/" || return 1
+    "lima-${vm_name}:$workspace/" "$pull_dir/files/" || return 1
   _ai_vault_rsync -anic --delete "${copy_filters[@]}" \
     "$pull_dir/files/" "$target_dir/" > "$pull_dir/preview.txt" || return 1
   _ai_vault_check_host_base "$target_dir" "$AI_VAULT_LIMA/$vm_name/.copy-baseline" || {
@@ -649,6 +710,13 @@ vault-ls() {
 
 # Stop a project VM, named VM, or --all
 vault-stop() {
+  local os=""
+  if [[ ${1:-} == --os ]]; then _ai_vault_os "${2:-}" || return 1; os=$2; shift 2; fi
+  [[ $os != macos || $AI_VAULT_MODE == project ]] || { echo "macOS does not support shared mode." >&2; return 1; }
+  if (( $# > 1 )) || [[ ${1:-} == -* && ( $1 != --all || -n $os ) ]]; then
+    echo "Usage: vault-stop [--os linux|macos] [vm] or vault-stop --all" >&2
+    return 1
+  fi
   if [[ ! -d "$AI_VAULT_VOL" ]]; then
     echo "AI Vault is locked."
     return 0
@@ -683,29 +751,35 @@ vault-stop() {
     if [[ "$AI_VAULT_MODE" == "shared" ]]; then
       vm_name="vault"
     else
-      vm_name="$("$AI_VAULT_HOME/bin/ai-sandbox" vm-name "${PWD:A}")"
+      vm_name=$(_ai_vault_project "${os:-linux}") || return 1
     fi
   fi
+  [[ -z $os ]] || _ai_vault_workspace "$vm_name" "$os" >/dev/null || return 1
   LIMA_HOME="$AI_VAULT_LIMA" limactl stop "$vm_name"
 }
 
-# Remove a project VM (protects vault-base unless --force)
+# Remove a project VM (both golden templates require --force)
 vault-rm() {
-  local force=0 vm_name=""
+  local force=0 vm_name="" os=""
   while (( $# > 0 )); do
     case "$1" in
+      --os) _ai_vault_os "${2:-}" || return 1; os="$2"; shift 2 ;;
       --force|-f) force=1; shift ;;
-      *) vm_name="$1"; shift ;;
+      *)
+        [[ $1 != -* && -z $vm_name ]] || { echo "Usage: vault-rm [--os linux|macos] [--force] [vm]" >&2; return 1; }
+        vm_name="$1"; shift ;;
     esac
   done
-  _ai_vault_ensure_unlocked || return 1
   if [[ -z "$vm_name" ]]; then
-    vm_name="$("$AI_VAULT_HOME/bin/ai-sandbox" vm-name "${PWD:A}")"
+    vm_name=$(_ai_vault_project "${os:-linux}") || return 1
   fi
-  if [[ "$vm_name" == "vault-base" && $force -eq 0 ]]; then
-    echo "Refusing to delete golden template 'vault-base' without --force." >&2
+  [[ $os != macos || $AI_VAULT_MODE == project ]] || { echo "macOS does not support shared mode." >&2; return 1; }
+  if (( ! force )) && _ai_vault_is_base "$vm_name"; then
+    echo "Refusing to delete golden template '$vm_name' without --force." >&2
     return 1
   fi
+  _ai_vault_ensure_unlocked || return 1
+  [[ -z $os ]] || _ai_vault_workspace "$vm_name" "$os" >/dev/null || return 1
   LIMA_HOME="$AI_VAULT_LIMA" limactl stop "$vm_name" 2>/dev/null || true
   LIMA_HOME="$AI_VAULT_LIMA" limactl delete "$vm_name"
 }
