@@ -42,13 +42,13 @@ includes the account or repository, so guest input never selects it. Redirects a
 - **Lima transport:** `ai-proxy` binds strictly to `127.0.0.1:<ephemeral-port>` and is exposed into the guest via a dedicated `ssh -R` reverse tunnel (`ControlMaster=no`) torn down in the zsh `always` block.
 - **Apple `container` transport:** `ai-proxy` binds to the `container` vmnet bridge (`192.168.64.1`, or `0.0.0.0` with strict `--allow-cidr 192.168.64.0/24` socket source-IP filtering when vmnet creates the bridge dynamically) + capability token auth.
 
-### 2. Copy Mode vs. Live-Mount Mode (`.git/hooks` Protection)
-- **Live-mount (`vault` / `oc` / `ai-tmp .`):** Fast two-way sync with your Mac IDE. On entry, `ai-vault` snapshots SHA-256 digests of `.git/config` and `.git/hooks/*` and warns immediately on exit if either was modified—preventing silent hook injection before your next host `git push`.
-- **Copy mode (`vault --copy` / `oc --copy` / `ai-tmp --copy`):** Zero host mounts (`--mount-none`). Changes are pulled back with `vault-pull`, which runs `rsync --safe-links --exclude='.git/'` into a staging folder and shows `diff -rq` before you merge.
-- **Host path guardrails:** Both `vault` and `ai-tmp` refuse to mount or copy `/`, `~`, or `~/.ssh`.
+### 2. Copy Mode vs. Live-Mount Mode (`.git` & Exclusions Protection)
+- **Live-mount (`vault` / `oc` / `ai-tmp .`):** Fast two-way sync with your Mac IDE. On entry, `ai-vault` snapshots SHA-256 digests of `.git/config` and `.git/hooks/*` and warns immediately on exit if either was modified—preventing silent hook injection before your next host `git push`. Switching a marked copy VM back to a live mount requires explicit `vault --rebind`.
+- **Copy mode (`vault --copy` / `oc --copy` / `ai-tmp --copy`):** Zero host mounts (`--mount-none`) using upstream `rsync >= 3.5.2`. Persistent VMs initialize `/workspace` once with `config/copy-excludes` + optional `.vaultignore` and track a host baseline + `.copy-generation`. `vault-pull` seals a private snapshot (`files/` + `receipt.json`, skipping devices, special files, `.vaultignore`, and `.git` in any ASCII case) for offline `vault-pull --apply [--delete] <stage>`.
+- **Host path & network guardrails:** Both `vault` and `ai-tmp` refuse to mount or copy `/`, `~`, `~/.ssh`, or any directory containing `services.json` (or when it has a hard link). Persistent VMs enforce Lima >= 2.3 with `networkOpts.hostLoopback: false` (VZ without `user-v2`) to block guest access to Mac `127.0.0.1` services.
 
 ### 3. Per-Project VM Isolation & Socket Path Budget
-- Each project gets its own cloned Lima VM named `p-<slug>-<4-char-hash>` (max 21 chars), cloned copy-on-write from a stopped `vault-base` golden template with **Rosetta (`x86_64`)** enabled.
+- Each project gets its own cloned Lima VM named `p-<slug>-<4-char-hash>` (Linux) or `m-<slug>-<4-char-hash>` (macOS, max 21 chars), cloned copy-on-write from a stopped golden template (`vault-base` with **Rosetta `x86_64`**, or `vault-base-macos`). Both golden template names are reserved.
 - Maximum Unix socket path length: `/Volumes/AIVault/lima/<21 chars>/sock/ssh.sock` = 61 bytes, safely below macOS's 104-byte `SUN_LEN` limit.
 
 ### 4. Operational Hygiene
