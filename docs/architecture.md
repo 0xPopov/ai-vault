@@ -48,3 +48,18 @@ With `ai-proxy`:
 - Never forward `SSH_AUTH_SOCK` into VMs or containers.
 - Commit local work before running unattended agent tasks on a live-mounted `$PWD`.
 - Perform `git push` from your Mac host (or use a fine-grained single-repo token).
+
+## Experimental macOS project VMs
+
+A separate stopped `vault-base-macos` supplies short `m-` project names.
+Both golden names are reserved. Keep the base free of sign-ins and signing
+material. Clones can inherit the guest password, SSH host keys, Keychain and
+other local state. Automated readiness checks cannot detect every credential.
+Treat guest administrator access and all agents in one VM as one trust zone.
+
+The macOS guest uses VZ plain mode with no configured host mounts. Lima supplies
+the guest home. The workspace and refresh archives live there, and a host marker
+detects changes to the workspace path. The same copy, snapshot and recovery
+rules apply. Host loopback protection leaves LAN and internet access possible.
+Review Xcode build phases, project.pbxproj, xcconfig, schemes, Package.swift
+and any returned executables before running them on the host.

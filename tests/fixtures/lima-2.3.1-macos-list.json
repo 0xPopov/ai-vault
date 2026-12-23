@@ -1,0 +1,96 @@
+{
+  "name": "macos-test",
+  "hostname": "lima-macos-test",
+  "status": "Stopped",
+  "dir": "/Users/test-user/.lima/macos-test",
+  "vmType": "vz",
+  "arch": "aarch64",
+  "cpus": 4,
+  "memory": 8589934592,
+  "disk": 75161927680,
+  "message": "The user password for GUI session is stored in the `~/password` file in the guest.\nConsider changing it after the first login.",
+  "sshConfigFile": "/Users/test-user/.lima/macos-test/ssh.config",
+  "config": {
+    "minimumLimaVersion": "2.1.0",
+    "vmType": "vz",
+    "os": "Darwin",
+    "arch": "aarch64",
+    "images": [
+      {
+        "location": "https://updates.cdn-apple.com/2026FallFCS/c202a724-db7e-4d56-917b-110aa0226507/UniversalMac_27.2.1_26B131_Restore.ipsw",
+        "arch": "aarch64",
+        "digest": "sha256:233e85a09887579d47d0b195e7db72be7f204261059c6946f719acf6b300814f"
+      }
+    ],
+    "cpus": 4,
+    "memory": "8GiB",
+    "disk": "70GiB",
+    "mountInotify": false,
+    "ssh": {
+      "localPort": 0,
+      "loadDotSSHPubKeys": false,
+      "forwardAgent": false,
+      "forwardX11": false,
+      "forwardX11Trusted": false
+    },
+    "firmware": {
+      "legacyBIOS": false
+    },
+    "audio": {
+      "device": "",
+      "interface": "",
+      "microphone": false
+    },
+    "video": {
+      "display": "default"
+    },
+    "upgradePackages": false,
+    "containerd": {
+      "system": false,
+      "user": false,
+      "archives": [
+        {
+          "location": "https://github.com/containerd/nerdctl/releases/download/v2.4.3/nerdctl-full-2.4.3-linux-amd64.tar.gz",
+          "arch": "x86_64",
+          "digest": "sha256:6147145ab338c5ab599491160e9257c5bffe0b038412a09e54e2cf31fdfd098d"
+        },
+        {
+          "location": "https://github.com/containerd/nerdctl/releases/download/v2.4.3/nerdctl-full-2.4.3-linux-arm64.tar.gz",
+          "arch": "aarch64",
+          "digest": "sha256:9f62470ce6ed42ec72db5389f861d7af35b67dfb66ff123c5827fac64eda6162"
+        }
+      ]
+    },
+    "guestInstallPrefix": "/usr/local",
+    "message": "The user password for GUI session is stored in the `~/password` file in the guest.\nConsider changing it after the first login.\n",
+    "networkOpts": {
+      "hostLoopback": true
+    },
+    "hostResolver": {
+      "ipv6": false
+    },
+    "propagateProxyEnv": true,
+    "caCerts": {
+      "removeDefaults": false
+    },
+    "plain": true,
+    "timezone": "",
+    "nestedVirtualization": false,
+    "user": {
+      "name": "test-user",
+      "comment": "Test User",
+      "home": "/Users/test-user.guest",
+      "shell": "/bin/zsh",
+      "uid": 501,
+      "passwordlessSudo": false
+    },
+    "tpm": false
+  },
+  "sshAddress": "127.0.0.1",
+  "protected": false,
+  "limaVersion": "2.3.1",
+  "HostOS": "darwin",
+  "HostArch": "aarch64",
+  "LimaHome": "/Users/test-user/.lima",
+  "IdentityFile": "/Users/test-user/.lima/_config/user"
+}

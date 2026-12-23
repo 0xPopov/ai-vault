@@ -11,10 +11,9 @@ mkfifo "$tmp/source/run.pipe"
 print original > "$tmp/source/edited"
 print original > "$tmp/source/deleted"
 limactl() {
-  local script="$5"
-  script=${script//\/workspace/$guest/workspace}
-  script=${script//\$backup$guest/\$backup}
-  command bash -c "${script//sudo /}"
+  [[ "$7" == /workspace && "$8" == sudo ]] || return 1
+  command bash -c 'sudo() { "$@"; }
+  '"$5" _ "$guest/workspace" "$8"
 }
 _ai_vault_rsync() {
   local -a args=("$@")

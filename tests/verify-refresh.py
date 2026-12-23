@@ -6,9 +6,11 @@ import pty
 import select
 import subprocess
 import time
+import sys
 
 master, slave = pty.openpty()
-process = subprocess.Popen(['zsh', str(Path(__file__).with_name('verify-copy.zsh')), '--refresh'],
+suite = 'verify-macos.zsh' if '--macos' in sys.argv else 'verify-copy.zsh'
+process = subprocess.Popen(['zsh', str(Path(__file__).with_name(suite)), '--refresh'],
                            stdin=slave, stdout=slave, stderr=slave)
 os.close(slave)
 output = b''
