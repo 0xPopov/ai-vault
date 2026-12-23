@@ -23,6 +23,7 @@ python3 "$REPO_ROOT/tests/verify-rsync.py" && pass "rsync version boundaries" ||
 for check in lazy-rsync tmp-return return; do
   zsh "$REPO_ROOT/tests/verify-$check.zsh" && pass "$check regression" || fail "$check regression"
 done
+zsh "$REPO_ROOT/tests/verify-lock.zsh" && pass "lock regression" || fail "lock regression"
 
 echo ""
 echo "=== 2. Credential Proxy Security Tests (ai-proxy) ==="
