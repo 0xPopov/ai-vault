@@ -88,6 +88,61 @@ ai-keys set openrouter
 ai-keys list
 ```
 
+### 4. Optional: GitHub and Other Services
+Agents can use an API without seeing its key. Access is off unless you name the service when starting a session.
+The guest gets a local URL and a session token. The key stays in Keychain.
+
+**GitHub, read-only, one repository.** Create a
+[fine-grained token](https://github.com/settings/personal-access-tokens/new) for only that repository,
+with read-only **Issues**, **Pull requests** and **Actions** permissions.
+```bash
+ai-keys set github
+vault --github owner/repo
+```
+
+**Any other HTTPS API with a key in a header.** Copy the example and keep only what you need:
+```bash
+mkdir -p ~/.config/ai-vault
+cp config/services.example.json ~/.config/ai-vault/services.json   # then edit it
+ai-keys set sentry
+vault --service sentry --service cloudflare-dns
+```
+
+Both flags also work with `oc`. Add `--no-proxy` to leave out AI provider keys, for
+example when agents are signed in with a subscription. `ai-tmp` does not support these flags.
+
+Inside the guest:
+```bash
+curl -s -H "Authorization: Bearer $AI_VAULT_TOKEN" "$AI_VAULT_GITHUB_URL/issues/12"
+curl -s -H "Authorization: Bearer $AI_VAULT_TOKEN" "$AI_VAULT_CLOUDFLARE_DNS_URL/dns_records"
+```
+A request outside the rules returns `403` with the list of allowed ones.
+
+Fields in `services.json`:
+
+| Field | Meaning |
+| :--- | :--- |
+| `url` | HTTPS address. Put the account, project or repository here, so the guest cannot choose another |
+| `allow` | Allowed requests, such as `"GET /issues/*"`. `*` is exactly one path segment. Everything else is denied |
+| `header`, `prefix` | Where the key goes. Default: `Authorization` and `Bearer ` |
+| `basic_user` | Use HTTP Basic authentication with this user name and the key as the password |
+
+**Private Git repositories, fetch only.** With the `my-repo-git` example and a token that can read Contents:
+```bash
+git -c http.extraHeader="Authorization: Bearer $AI_VAULT_TOKEN" clone "$AI_VAULT_MY_REPO_GIT_URL" my-repo
+```
+
+Before you add a service:
+- Keep `services.json` out of every folder that a VM mounts. `vault` and `ai-tmp` refuse to start in a folder
+  that contains it, or while it has a hard link.
+- Give the key itself the smallest possible permissions. The proxy rules are a second barrier.
+- Query strings and request bodies are not checked. Allow a `POST` only if you accept any body the agent
+  may send. A GraphQL endpoint takes every operation through one `POST`, so it cannot be limited here.
+- The proxy protects the key, not the data. Text from an API can contain instructions aimed at the agent,
+  and the agent can send what it reads to the internet.
+- Do not use an API that repeats request headers in its response. It would show the key to the guest.
+- Databases, AWS request signing and `gh` are not supported. Follow GitHub pages with `?page=2`.
+
 ---
 
 ## Daily Usage

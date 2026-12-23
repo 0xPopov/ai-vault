@@ -59,6 +59,17 @@ _ai_vault_check_safe_dir() {
     echo "Refusing to expose $dir into $label (host isolation guardrail). cd into a project directory first." >&2
     return 1
   fi
+  # A guest must never be able to create or edit the service rules, not even in a session that does not
+  # use them. -ef also matches a path typed in another letter case; (Nl+1) finds hard links.
+  local rules="${AI_VAULT_SERVICES:-$HOME/.config/ai-vault/services.json}"
+  rules="${rules:A}"
+  local -a linked=("$rules"(Nl+1))
+  local parent="${rules:h}"
+  while [[ "$parent" != / && ! "$parent" -ef "$dir" ]]; do parent="${parent:h}"; done
+  if [[ ${#linked} -gt 0 || "$parent" != / ]]; then
+    echo "Refusing to expose the service rules to $label: $rules must be outside the project and have no hard links." >&2
+    return 1
+  fi
 }
 
 # Validate explicit VM names (<=23 chars keeps Lima socket path under macOS 104-byte limit)
@@ -70,12 +81,13 @@ _ai_vault_validate_name() {
   fi
 }
 
-# Wait up to 3s for ai-proxy ready JSON file
+# Wait up to 15s for ai-proxy ready JSON file: a Mac that has just booted a VM is slow.
 _ai_proxy_wait_ready() {
-  local ready_file="$1"
+  local ready_file="$1" pid="$2"
   local i=0
-  while (( i < 60 )); do
+  while (( i < 300 )); do
     [[ -s "$ready_file" ]] && return 0
+    kill -0 "$pid" 2>/dev/null || return 1
     sleep 0.05
     (( i++ ))
   done
@@ -114,6 +126,12 @@ _ai_proxy_build_env_pairs() {
         pairs+=(
           "OPENROUTER_BASE_URL=http://${base_host}:${port}/openrouter/v1"
           "OPENROUTER_API_KEY=${cap_token}"
+        )
+        ;;
+      *)  # --github and --service
+        pairs+=(
+          "AI_VAULT_${${(U)prov}//-/_}_URL=http://${base_host}:${port}/${prov}"
+          "AI_VAULT_TOKEN=${cap_token}"
         )
         ;;
     esac
@@ -310,7 +328,10 @@ PYCLEAN
 #     --name <name>   Explicit VM name (e.g. parallel worker on same project)
 #     --rebind        Stop & rebind VM if currently mounted to a different mode/dir
 #     --no-proxy      Disable host-side credential proxy for this session
+#     --github <owner/repo>  Read-only GitHub access to one repository through the proxy
+#     --service <name>       Access to a service from ~/.config/ai-vault/services.json
 vault() {
+  local -a proxy_args=()
   local copy_mode=0 rebind=0 use_proxy=1 refresh_copy=0
   local mode="$AI_VAULT_MODE"
   local custom_name=""
@@ -331,6 +352,9 @@ vault() {
         fi
         shift 2
         ;;
+      --github|--service)
+        [[ -n "${2:-}" && "$2" != -* ]] || { echo "vault $1 requires a value." >&2; return 1; }
+        proxy_args+=("$1" "$2"); shift 2 ;;
       -h|--help)
         cat <<'EOF'
 Usage: vault [options] [command...]
@@ -342,6 +366,10 @@ Options:
   --shared         Use the single shared 'vault' VM instead of a per-project VM
   --rebind         Switch folders or mount modes. Required to leave a marked copy for a writable host mount
   --no-proxy       Skip host-side credential-injecting reverse proxy
+  --github <owner/repo>
+                   Read issues, pull requests and CI runs of one GitHub repository
+  --service <name> Use a service from ~/.config/ai-vault/services.json (repeatable)
+                   With --no-proxy, only --github and --service go through the proxy
 
 Examples:
   vault                    # Per-project VM shell with live $PWD mount
@@ -364,6 +392,11 @@ EOF
 
   local target_dir="${PWD:A}"
   _ai_vault_check_safe_dir "$target_dir" "AI Vault" || return 1
+  if (( ${#proxy_args} )); then
+    (( use_proxy )) || proxy_args+=(--no-ai-keys)
+    use_proxy=1
+    "$AI_VAULT_HOME/bin/ai-proxy" --check "${proxy_args[@]}" || return 1
+  fi
   _ai_vault_ensure_unlocked || return 1
 
   # Resolve VM instance name
@@ -461,26 +494,31 @@ EOF
     ready_file="$(mktemp "${TMPDIR:-/tmp}/ai-proxy.XXXXXX")"
     rm -f "$ready_file"
     AI_PROXY_CAP_TOKEN="$cap_token" "$AI_VAULT_HOME/bin/ai-proxy" \
-      --bind 127.0.0.1 --port 0 --ready-file "$ready_file" >/dev/null 2>&1 &
+      --bind 127.0.0.1 --port 0 --ready-file "$ready_file" "${proxy_args[@]}" >/dev/null 2>&1 &
     proxy_pid=$!
 
-    if _ai_proxy_wait_ready "$ready_file"; then
+    if _ai_proxy_wait_ready "$ready_file" "$proxy_pid"; then
       local proxy_port providers_csv
       proxy_port="$(jq -r '.port' "$ready_file")"
       providers_csv="$(jq -r '.providers | join(",")' "$ready_file")"
       if [[ -n "$providers_csv" ]]; then
-        ssh -F "$ssh_cfg" \
-          -o ControlMaster=no -o ControlPath=none -o ExitOnForwardFailure=yes \
-          -N -R "127.0.0.1:${proxy_port}:127.0.0.1:${proxy_port}" "lima-${vm_name}" >/dev/null 2>&1 &
-        tunnel_pid=$!
-        sleep 0.25
-        if kill -0 "$tunnel_pid" 2>/dev/null; then
+        # The first attempt can fail while a freshly booted guest is still settling.
+        local attempt
+        for attempt in 1 2 3 4 5; do
+          ssh -F "$ssh_cfg" \
+            -o ControlMaster=no -o ControlPath=none -o ExitOnForwardFailure=yes \
+            -N -R "127.0.0.1:${proxy_port}:127.0.0.1:${proxy_port}" "lima-${vm_name}" >/dev/null 2>&1 &
+          tunnel_pid=$!
+          sleep 0.25
+          kill -0 "$tunnel_pid" 2>/dev/null && break
+          tunnel_pid=""
+          sleep 1
+        done
+        if [[ -n "$tunnel_pid" ]]; then
           local line
           while IFS= read -r line; do
             [[ -n "$line" ]] && guest_env_args+=("$line")
           done < <(_ai_proxy_build_env_pairs "127.0.0.1" "$proxy_port" "$cap_token" "$providers_csv")
-        else
-          tunnel_pid=""
         fi
       else
         kill "$proxy_pid" 2>/dev/null || true
@@ -490,6 +528,18 @@ EOF
       kill "$proxy_pid" 2>/dev/null || true
       proxy_pid=""
     fi
+  fi
+
+  # Requested services must not be silently missing from the session.
+  if (( ${#proxy_args} && ! ${#guest_env_args} )); then
+    if [[ -n "$proxy_pid" ]]; then
+      kill "$proxy_pid" 2>/dev/null || true
+      echo "The SSH tunnel for --github/--service did not start." >&2
+    else
+      echo "The proxy for --github/--service did not start." >&2
+    fi
+    rm -f "$ready_file"
+    return 1
   fi
 
   # Enter the VM with guaranteed cleanup of proxy, tunnel, iTerm2 profile, and git-hook check
@@ -533,6 +583,9 @@ oc() {
   local -a vflags=()
   while (( $# > 0 )); do
     case "$1" in
+      --github|--service)
+        [[ -n "${2:-}" && "$2" != -* ]] || { echo "oc $1 requires a value." >&2; return 1; }
+        vflags+=("$1" "$2"); shift 2 ;;
       --copy|--refresh-copy|--shared|--project|--rebind|--no-proxy)
         vflags+=("$1"); shift ;;
       --name)
@@ -806,7 +859,7 @@ EOF
       --ready-file "$ready_file" >/dev/null 2>&1 &
     proxy_pid=$!
 
-    if _ai_proxy_wait_ready "$ready_file"; then
+    if _ai_proxy_wait_ready "$ready_file" "$proxy_pid"; then
       local proxy_port providers_csv line
       proxy_port="$(jq -r '.port' "$ready_file")"
       providers_csv="$(jq -r '.providers | join(",")' "$ready_file")"

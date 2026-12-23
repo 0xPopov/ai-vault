@@ -11,6 +11,7 @@ Zero external dependencies (Python 3 standard library only).
 """
 
 import argparse
+import base64
 import errno
 import hmac
 import http.client
@@ -39,6 +40,7 @@ class ProviderSpec:
     auth_header: str
     auth_prefix: str
     allowed_routes: Tuple[Tuple[str, re.Pattern], ...]
+    basic_user: str = ""
 
 
 PROVIDERS: Dict[str, ProviderSpec] = {
@@ -104,6 +106,97 @@ PROVIDERS: Dict[str, ProviderSpec] = {
     ),
 }
 
+# Built-in rules for --github owner/repo. Read-only.
+GITHUB_ALLOW = [
+    "GET /issues",
+    "GET /issues/*",
+    "GET /issues/*/comments",
+    "GET /pulls",
+    "GET /pulls/*",
+    "GET /pulls/*/comments",
+    "GET /pulls/*/commits",
+    "GET /pulls/*/files",
+    "GET /pulls/*/reviews",
+    "GET /actions/runs",
+    "GET /actions/runs/*",
+    "GET /actions/runs/*/jobs",
+]
+
+
+def make_service(name: str, item: dict) -> ProviderSpec:
+    """Turn one service definition into a ProviderSpec. Anything unclear is an error."""
+    if not re.fullmatch(r"[a-z][a-z0-9-]{0,30}", name) or name in PROVIDERS:
+        raise ValueError("invalid or reserved name")
+    if not isinstance(item, dict) or not {"url", "allow"} <= set(item) <= {
+        "url", "allow", "header", "prefix", "basic_user"
+    }:
+        raise ValueError("needs url and allow; optional: header, prefix, basic_user")
+    allow = item["allow"]
+    texts = [v for k, v in item.items() if k != "allow"]
+    if not isinstance(allow, list) or not allow or not all(
+        isinstance(v, str) and v.isprintable() for v in texts + allow
+    ):
+        raise ValueError("values must be plain text and allow must be a non-empty list")
+    url = urllib.parse.urlsplit(item["url"])
+    if (
+        url.scheme != "https" or not url.hostname or "@" in url.netloc
+        or url.query or url.fragment or has_path_traversal(url.path)
+    ):
+        raise ValueError("url must be plain https without credentials or a query")
+    if "basic_user" in item and ("header" in item or "prefix" in item):
+        raise ValueError("basic_user cannot be combined with header or prefix")
+    header = item.get("header", "Authorization")
+    if not re.fullmatch(r"[A-Za-z0-9-]+", header):
+        raise ValueError("invalid header")
+    routes = []
+    for rule in allow:
+        # "*" stands for exactly one path segment. There is no wildcard for a whole subtree.
+        if not re.fullmatch(
+            r"(GET|POST|PUT|PATCH|DELETE) (/([A-Za-z0-9._~:@+-]+|\*))+/?", rule
+        ) or has_path_traversal(rule.split(" ")[1]):
+            raise ValueError(f"invalid rule: {rule}")
+        method, path = rule.split(" ")
+        routes.append((method, re.compile(re.escape(path).replace(r"\*", "[^/]+") + r"\Z")))
+    return ProviderSpec(
+        name=name,
+        env_var="AI_VAULT_SERVICE_" + name.upper().replace("-", "_"),
+        upstream_host=url.hostname,
+        upstream_port=url.port or 443,
+        use_tls=True,
+        path_prefix=url.path.rstrip("/"),
+        auth_header=header,
+        auth_prefix="Basic " if "basic_user" in item
+        else item.get("prefix", "" if "header" in item else "Bearer "),
+        allowed_routes=tuple(routes),
+        basic_user=item.get("basic_user", ""),
+    )
+
+
+def load_services(github_repo: str, names: List[str], path: str) -> Dict[str, ProviderSpec]:
+    """Only services requested for this session are enabled."""
+    services: Dict[str, ProviderSpec] = {}
+    if github_repo:
+        if not re.fullmatch(r"[A-Za-z0-9-]+/(?!\.{1,2}$)[A-Za-z0-9._-]+", github_repo):
+            raise ValueError("--github needs owner/repo")
+        services["github"] = make_service(
+            "github",
+            {"url": f"https://api.github.com/repos/{github_repo}", "allow": GITHUB_ALLOW},
+        )
+    if names:
+        with open(path, encoding="utf-8") as fh:
+            config = json.load(fh)
+        for name in names:
+            if name == "github":
+                raise ValueError("github is built in; use --github owner/repo or another name")
+            if not isinstance(config, dict) or name not in config:
+                raise ValueError(f"service '{name}' is not in {path}")
+            try:
+                services[name] = make_service(name, config[name])
+            except ValueError as exc:
+                raise ValueError(f"service '{name}': {exc}") from None
+    return services
+
+
 HOP_BY_HOP_HEADERS = frozenset(
     {
         "connection",
@@ -123,6 +216,10 @@ STRIP_CLIENT_AUTH_HEADERS = frozenset(
         "x-api-key",
         "x-goog-api-key",
         "host",
+        # Some servers let these turn an allowed POST into another method.
+        "x-http-method",
+        "x-http-method-override",
+        "x-method-override",
     }
 )
 
@@ -195,12 +292,14 @@ class ProxyServer(http.server.ThreadingHTTPServer):
         self,
         server_address: Tuple[str, int],
         cap_token: str,
+        providers: Dict[str, ProviderSpec],
         secrets: Dict[str, str],
         overrides: Dict[str, Tuple[str, int, bool]],
         allow_networks: List[ipaddress._BaseNetwork],
         verbose: bool = False,
     ):
         self.cap_token = cap_token
+        self.providers = providers
         self.secrets = secrets
         self.overrides = overrides
         self.allow_networks = allow_networks
@@ -320,7 +419,7 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
             return
 
         prov_name, sub_path = parts[0], "/" + parts[1]
-        spec = PROVIDERS.get(prov_name)
+        spec = server.providers.get(prov_name)
         if spec is None:
             self._send_json(403, {"error": "unknown_provider"})
             return
@@ -343,6 +442,7 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                     "provider": prov_name,
                     "method": method,
                     "path": sub_path,
+                    "allowed": [f"{m} {p.pattern}" for m, p in spec.allowed_routes],
                 },
             )
             return
@@ -367,7 +467,7 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
             kl = k.lower()
             if kl in HOP_BY_HOP_HEADERS or kl in STRIP_CLIENT_AUTH_HEADERS or kl in conn_tokens:
                 continue
-            if kl == "content-length":
+            if kl in ("content-length", spec.auth_header.lower()):
                 continue
             fwd_headers[k] = v
 
@@ -440,7 +540,8 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
             pass
         except Exception as exc:
             try:
-                self._send_json(502, {"error": "upstream_error", "detail": str(exc)})
+                # Not str(exc): http.client puts an invalid header value, the key, in its message.
+                self._send_json(502, {"error": "upstream_error", "detail": type(exc).__name__})
             except Exception:
                 pass
         finally:
@@ -515,8 +616,44 @@ def main() -> int:
         action="store_true",
         help="If --bind IP is not yet assigned (e.g. dynamic vmnet bridge), bind 0.0.0.0 with --allow-cidr enforced",
     )
+    parser.add_argument(
+        "--github", default="", help="Allow read-only GitHub access to this owner/repo"
+    )
+    parser.add_argument(
+        "--service", action="append", default=[], help="Enable this service from services.json"
+    )
+    parser.add_argument(
+        "--no-ai-keys", action="store_true", help="Do not load AI provider keys"
+    )
+    parser.add_argument(
+        "--check", action="store_true", help="Check the selected services and their keys, then exit"
+    )
     parser.add_argument("--verbose", action="store_true", help="Log requests to stderr")
     args = parser.parse_args()
+
+    providers = {} if args.no_ai_keys else dict(PROVIDERS)
+    services_file = os.environ.get("AI_VAULT_SERVICES") or os.path.expanduser(
+        "~/.config/ai-vault/services.json"
+    )
+    try:
+        services = load_services(args.github, args.service, services_file)
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(f"[ai-proxy] Error: {exc}\n")
+        return 1
+    providers.update(services)
+
+    secrets: Dict[str, str] = {}
+    for prov_name, spec in providers.items():
+        val = load_keychain_secret(spec.env_var)
+        if val and spec.basic_user:
+            val = base64.b64encode(f"{spec.basic_user}:{val}".encode()).decode()
+        if val:
+            secrets[prov_name] = val
+        elif prov_name in services:
+            sys.stderr.write(f"[ai-proxy] Error: no key. Run: ai-keys set {prov_name}\n")
+            return 1
+    if args.check:
+        return 0
 
     cap_token = os.environ.get(args.token_env, "").strip()
     if not cap_token or len(cap_token) < 16:
@@ -537,16 +674,11 @@ def main() -> int:
         prov, host, port, use_tls = parse_upstream_override(item)
         overrides[prov] = (host, port, use_tls)
 
-    secrets: Dict[str, str] = {}
-    for prov_name, spec in PROVIDERS.items():
-        val = load_keychain_secret(spec.env_var)
-        if val:
-            secrets[prov_name] = val
-
     try:
         server = ProxyServer(
             (args.bind, args.port),
             cap_token=cap_token,
+            providers=providers,
             secrets=secrets,
             overrides=overrides,
             allow_networks=allow_networks,
@@ -562,6 +694,7 @@ def main() -> int:
             server = ProxyServer(
                 ("0.0.0.0", args.port),
                 cap_token=cap_token,
+                providers=providers,
                 secrets=secrets,
                 overrides=overrides,
                 allow_networks=allow_networks,

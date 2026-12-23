@@ -1,0 +1,25 @@
+{
+  "sentry": {
+    "url": "https://sentry.io/api/0/organizations/YOUR-ORG",
+    "allow": [
+      "GET /issues/",
+      "GET /issues/*/",
+      "GET /issues/*/events/*/"
+    ]
+  },
+  "cloudflare-dns": {
+    "url": "https://api.cloudflare.com/client/v4/zones/YOUR-ZONE-ID",
+    "allow": [
+      "GET /dns_records",
+      "GET /dns_records/*"
+    ]
+  },
+  "my-repo-git": {
+    "url": "https://github.com/OWNER/REPO.git",
+    "basic_user": "x-access-token",
+    "allow": [
+      "GET /info/refs",
+      "POST /git-upload-pack"
+    ]
+  }
+}
