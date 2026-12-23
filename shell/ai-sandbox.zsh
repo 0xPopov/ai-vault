@@ -456,16 +456,28 @@ vault-stop() {
     return 0
   fi
   if [[ "${1:-}" == "--all" ]]; then
-    local name
-    for name in $(LIMA_HOME="$AI_VAULT_LIMA" limactl list -q 2>/dev/null); do
-      local st
-      st=$(LIMA_HOME="$AI_VAULT_LIMA" limactl list -f '{{.Status}}' "$name" 2>/dev/null)
-      if [[ "$st" == "Running" ]]; then
+    local name names st
+    local failed=0
+    names=$(LIMA_HOME="$AI_VAULT_LIMA" limactl list -q) || return 1
+    for name in ${(f)names}; do
+      if ! st=$(LIMA_HOME="$AI_VAULT_LIMA" limactl list -f '{{.Status}}' "$name"); then
+        echo "Cannot determine state of $name." >&2
+        failed=1
+        continue
+      fi
+      if [[ "$st" == Running ]]; then
         echo "Stopping $name..."
-        LIMA_HOME="$AI_VAULT_LIMA" limactl stop "$name" >/dev/null || true
+        LIMA_HOME="$AI_VAULT_LIMA" limactl stop "$name" || failed=1
+      fi
+      if ! st=$(LIMA_HOME="$AI_VAULT_LIMA" limactl list -f '{{.Status}}' "$name"); then
+        echo "Cannot verify final state of $name." >&2
+        failed=1
+      elif [[ "$st" != Stopped ]]; then
+        echo "VM $name has status '$st'; expected Stopped." >&2
+        failed=1
       fi
     done
-    return 0
+    return "$failed"
   fi
 
   local vm_name="${1:-}"
@@ -503,7 +515,7 @@ vault-rm() {
 # Stop ALL running Vault VMs and immediately re-lock/encrypt the volume
 vault-lock() {
   if [[ -d "$AI_VAULT_VOL" ]]; then
-    vault-stop --all
+    vault-stop --all || return 1
     diskutil eject "$AI_VAULT_VOL" && echo "AI Vault locked & encrypted."
   else
     echo "AI Vault is already locked."

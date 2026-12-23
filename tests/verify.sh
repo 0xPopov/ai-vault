@@ -17,6 +17,7 @@ python3 -m py_compile "$REPO_ROOT/bin/ai-proxy" && pass "bin/ai-proxy Python com
 jq empty "$REPO_ROOT/iterm2/ai-sandbox.json" && pass "iterm2/ai-sandbox.json valid JSON" || fail "iterm2/ai-sandbox.json valid JSON"
 
 zsh "$REPO_ROOT/tests/verify-network.zsh" && pass "network regression" || fail "network regression"
+zsh "$REPO_ROOT/tests/verify-lock.zsh" && pass "lock regression" || fail "lock regression"
 
 echo ""
 echo "=== 2. Credential Proxy Security Tests (ai-proxy) ==="
