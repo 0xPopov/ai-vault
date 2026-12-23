@@ -144,6 +144,8 @@ finally:
     if os.path.exists(ready_path):
         os.unlink(ready_path)
 PY
+python3 "$REPO_ROOT/tests/verify-services.py" && pass "GitHub and custom services: opt-in, default-deny" || fail "GitHub and custom services"
+zsh "$REPO_ROOT/tests/verify-services.zsh" && pass "vault --github/--service session wiring" || fail "vault --github/--service session wiring"
 
 echo ""
 echo "=== 3. Ephemeral MicroVM (ai-tmp) Isolation, Proxy Reachability & Copy Mode ==="

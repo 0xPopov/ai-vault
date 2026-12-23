@@ -9,6 +9,13 @@ AI_VAULT_BUNDLE="${AI_VAULT_BUNDLE:-$HOME/.ai-vault.sparsebundle}"
 AI_VAULT_VOL="${AI_VAULT_VOL:-/Volumes/AIVault}"
 AI_VAULT_LIMA="${AI_VAULT_LIMA:-$AI_VAULT_VOL/lima}"
 
+AI_VAULT_SERVICES="${AI_VAULT_SERVICES:-$HOME/.config/ai-vault/services.json}"
+
+service_names() {
+  echo github
+  if [[ -f "$AI_VAULT_SERVICES" ]]; then jq -r 'keys[]' "$AI_VAULT_SERVICES"; fi
+}
+
 provider_to_env() {
   case "$(echo "$1" | tr '[:upper:]' '[:lower:]')" in
     anthropic)  echo "ANTHROPIC_API_KEY" ;;
@@ -16,7 +23,11 @@ provider_to_env() {
     gemini)     echo "GEMINI_API_KEY" ;;
     openrouter) echo "OPENROUTER_API_KEY" ;;
     *)
-      echo "Unknown provider: $1 (supported: anthropic, openai, gemini, openrouter)" >&2
+      if service_names | grep -Fx -- "$1" >/dev/null; then
+        echo "AI_VAULT_SERVICE_$(echo "$1" | tr 'a-z-' 'A-Z_')"
+        return 0
+      fi
+      echo "Unknown provider: $1 (supported: anthropic, openai, gemini, openrouter, github or a name from $AI_VAULT_SERVICES)" >&2
       return 1
       ;;
   esac
@@ -29,19 +40,35 @@ cmd_keys() {
     set)
       local prov="${1:-}"
       if [[ -z "$prov" ]]; then
-        echo "Usage: ai-keys set <anthropic|openai|gemini|openrouter>" >&2
+        echo "Usage: ai-keys set <anthropic|openai|gemini|openrouter|github|service>" >&2
         return 1
       fi
       local env_var
       env_var="$(provider_to_env "$prov")"
       echo "Saving $env_var to macOS Keychain (service: ai-sandbox:$env_var)..."
-      security add-generic-password -U -a "$USER" -s "ai-sandbox:$env_var" -w
-      echo "Saved $prov key in macOS Keychain."
+      # The prompt of `security -w` silently cuts keys at 128 characters, so read the key here.
+      # It goes to `security -i` through stdin, never as a process argument.
+      local value LC_ALL=C
+      read -rsp "Paste the key and press Enter (input is hidden): " value || true
+      echo
+      value="${value#"${value%%[![:space:]]*}"}"
+      value="${value%"${value##*[![:space:]]}"}"
+      if [[ -z "$value" || "$value" == *[!\ -~]* || ${#value} -gt 1000 ]]; then
+        echo "Nothing saved: the key must be 1 to 1000 plain characters." >&2
+        return 1
+      fi
+      printf 'add-generic-password -U -a "%s" -s "ai-sandbox:%s" -X %s\n' "$USER" "$env_var" \
+        "$(printf '%s' "$value" | od -An -v -tx1 | tr -d ' \n')" | security -i >/dev/null || true
+      if [[ "$(security find-generic-password -a "$USER" -s "ai-sandbox:$env_var" -w)" != "$value" ]]; then
+        echo "Keychain did not store the key correctly." >&2
+        return 1
+      fi
+      echo "Saved $prov key in macOS Keychain (${#value} characters)."
       ;;
     rm|delete)
       local prov="${1:-}"
       if [[ -z "$prov" ]]; then
-        echo "Usage: ai-keys rm <anthropic|openai|gemini|openrouter>" >&2
+        echo "Usage: ai-keys rm <anthropic|openai|gemini|openrouter|github|service>" >&2
         return 1
       fi
       local env_var
@@ -51,7 +78,7 @@ cmd_keys() {
       ;;
     list|ls)
       printf "%-12s %-22s %s\n" "PROVIDER" "KEYCHAIN SERVICE" "STATUS"
-      for prov in anthropic openai gemini openrouter; do
+      for prov in anthropic openai gemini openrouter $(service_names); do
         local env_var status_str
         env_var="$(provider_to_env "$prov")"
         if security find-generic-password -a "$USER" -s "ai-sandbox:$env_var" >/dev/null 2>&1; then
@@ -63,7 +90,7 @@ cmd_keys() {
       done
       ;;
     *)
-      echo "Usage: ai-keys <list|set|rm> [anthropic|openai|gemini|openrouter]" >&2
+      echo "Usage: ai-keys <list|set|rm> [anthropic|openai|gemini|openrouter|github|service]" >&2
       return 1
       ;;
   esac

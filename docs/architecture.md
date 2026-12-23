@@ -31,6 +31,13 @@ With `ai-proxy`:
 | `/openai` | `https://api.openai.com` | `Authorization: Bearer` | `POST /v1/responses`, `POST /v1/chat/completions` |
 | `/gemini` | `https://generativelanguage.googleapis.com` | `x-goog-api-key` | `POST /v1beta/models/*:generateContent`, `*:streamGenerateContent` |
 | `/openrouter` | `https://openrouter.ai/api` | `Authorization: Bearer` | `POST /v1/chat/completions`, `POST /v1/responses` |
+| `/github` (only with `--github owner/repo`) | `https://api.github.com/repos/<owner>/<repo>` | `Authorization: Bearer` | `GET` for `/issues`, `/pulls`, `/actions/runs` and selected subpaths (`GITHUB_ALLOW` in `bin/ai-proxy`) |
+| `/<name>` (only with `--service <name>`) | `url` from the host's `services.json` | Set per service | `allow` rules from `services.json` |
+
+Services use the same rules as `--github`. The definition file and the key stay on the host. Every
+`vault` and `ai-tmp` start is refused if the project contains that file or the file has a hard link. This also
+applies without `--service`, because a guest could change the rules for a later session. The pinned URL
+includes the account or repository, so guest input never selects it. Redirects are passed back, not followed.
 
 - **Lima transport:** `ai-proxy` binds strictly to `127.0.0.1:<ephemeral-port>` and is exposed into the guest via a dedicated `ssh -R` reverse tunnel (`ControlMaster=no`) torn down in the zsh `always` block.
 - **Apple `container` transport:** `ai-proxy` binds to the `container` vmnet bridge (`192.168.64.1`, or `0.0.0.0` with strict `--allow-cidr 192.168.64.0/24` socket source-IP filtering when vmnet creates the bridge dynamically) + capability token auth.
