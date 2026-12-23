@@ -9,6 +9,9 @@ FAIL=0
 pass() { printf "\033[32mPASS\033[0m %s\n" "$1"; PASS=$((PASS + 1)); }
 fail() { printf "\033[31mFAIL\033[0m %s\n" "$1"; FAIL=$((FAIL + 1)); }
 
+RSYNC_BIN=$("$REPO_ROOT/bin/ai-sandbox" rsync-path)
+"$RSYNC_BIN" --version
+"$REPO_ROOT/bin/ai-sandbox" check-rsync && pass "supported rsync version" || fail "supported rsync version"
 echo "=== 1. Syntax & Static Checks ==="
 zsh -n "$REPO_ROOT/shell/ai-sandbox.zsh" && pass "shell/ai-sandbox.zsh syntax" || fail "shell/ai-sandbox.zsh syntax"
 bash -n "$REPO_ROOT/bin/ai-sandbox" && pass "bin/ai-sandbox syntax" || fail "bin/ai-sandbox syntax"
@@ -16,6 +19,10 @@ bash -n "$REPO_ROOT/install.sh" && pass "install.sh syntax" || fail "install.sh 
 python3 -m py_compile "$REPO_ROOT/bin/ai-proxy" && pass "bin/ai-proxy Python compile" || fail "bin/ai-proxy Python compile"
 jq empty "$REPO_ROOT/iterm2/ai-sandbox.json" && pass "iterm2/ai-sandbox.json valid JSON" || fail "iterm2/ai-sandbox.json valid JSON"
 
+python3 "$REPO_ROOT/tests/verify-rsync.py" && pass "rsync version boundaries" || fail "rsync version boundaries"
+for check in lazy-rsync tmp-return return; do
+  zsh "$REPO_ROOT/tests/verify-$check.zsh" && pass "$check regression" || fail "$check regression"
+done
 zsh "$REPO_ROOT/tests/verify-lock.zsh" && pass "lock regression" || fail "lock regression"
 
 echo ""
