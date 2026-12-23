@@ -132,6 +132,18 @@ Run the automated security & isolation test suite:
 
 See [docs/architecture.md](docs/architecture.md) for the full threat model, trust zones, and proxy route allowlist.
 
+### Host loopback restriction (Lima 2.3+)
+
+New golden VMs set `networkOpts.hostLoopback: false`. Persistent VM entry requires
+Lima >= 2.3 and VZ without the unsupported `user-v2` network. Existing stopped VMs
+are updated before start. A running VM with the old default is refused: stop it
+explicitly with `vault-stop`, then reconnect. No automatic forced shutdown occurs.
+This blocks the default guest route to host loopback, not host LAN addresses or
+other LAN devices. Loopback-based outbound HTTP proxies may stop working. The
+credential proxy still uses the existing SSH reverse tunnel; real guest tunnel,
+AI API reachability and LAN/loopback probes remain integration tests, not claims
+established by the mocked configuration tests.
+
 ## License
 
 [MIT](LICENSE)

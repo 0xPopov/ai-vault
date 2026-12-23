@@ -16,6 +16,8 @@ bash -n "$REPO_ROOT/install.sh" && pass "install.sh syntax" || fail "install.sh 
 python3 -m py_compile "$REPO_ROOT/bin/ai-proxy" && pass "bin/ai-proxy Python compile" || fail "bin/ai-proxy Python compile"
 jq empty "$REPO_ROOT/iterm2/ai-sandbox.json" && pass "iterm2/ai-sandbox.json valid JSON" || fail "iterm2/ai-sandbox.json valid JSON"
 
+zsh "$REPO_ROOT/tests/verify-network.zsh" && pass "network regression" || fail "network regression"
+
 echo ""
 echo "=== 2. Credential Proxy Security Tests (ai-proxy) ==="
 python3 - "$REPO_ROOT/bin/ai-proxy" <<'PY' && pass "ai-proxy auth, allowlist (401/403), header injection & query-key stripping" || fail "ai-proxy security tests"
