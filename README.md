@@ -20,7 +20,7 @@ Run AI coding agents (OpenCode, Claude Code, Codex, and others) in isolated, enc
 ```mermaid
 flowchart LR
   subgraph Host["Your Mac (Trusted)"]
-    KC["macOS Keychain - API and Service Keys"]
+    KC["macOS Keychain or Password Manager - API and Service Keys"]
     SV["services.json - Custom API Rules"]
     PX["ai-proxy - Local Proxy"]
     SB["ai-vault.sparsebundle - Encrypted Disk"]
@@ -153,7 +153,7 @@ vault-pull --apply --delete <dir>   # Same, plus apply deletions listed in the p
 
 ## Giving Agents Access to GitHub & Other APIs (Without Sharing Keys)
 
-By default, agents cannot access GitHub or third-party APIs. You can turn them on per session while keeping the real tokens locked in macOS Keychain.
+By default, agents cannot access GitHub or third-party APIs. You can turn them on per session while keeping the real tokens on your Mac, in macOS Keychain or your password manager.
 
 ### Read-Only GitHub for One Repo
 Create a [fine-grained GitHub token](https://github.com/settings/personal-access-tokens/new) scoped to **one repository** with read-only **Issues**, **Pull requests**, and **Actions** permissions:
@@ -195,7 +195,8 @@ Example `~/.config/ai-vault/services.json`:
 | `url` | Fixed HTTPS base URL (include your org/project/repo so the guest can't change it) |
 | `allow` | Allowed `METHOD /path` rules (`*` matches one path segment; everything else is `403`) |
 | `header`, `prefix` | Auth header and prefix (defaults: `Authorization` and `Bearer `) |
-| `basic_user` | Use HTTP Basic auth with this username and the Keychain key as password |
+| `basic_user` | Use HTTP Basic auth with this username and the key as password |
+| `key_command` | Get the key from a password manager instead of Keychain (see below) |
 
 - Both `--github` and `--service` also work with `oc`.
 - Combine with `--no-proxy` (e.g., `vault --no-proxy --github owner/repo`) to leave out AI provider keys when your agent is signed in via subscription.
@@ -207,6 +208,34 @@ Example `~/.config/ai-vault/services.json`:
   - Keep `services.json` outside any project folder—`vault` and `ai-tmp` refuse to run if the project contains it or if it has a hard link.
   - Query strings and request bodies aren't inspected (so GraphQL cannot be restricted to read-only), and the proxy protects **keys**, not response data.
   - Not supported: databases, AWS SigV4 signing, `gh` CLI, and `ai-tmp`.
+
+### Keys from 1Password, Proton Pass or KeePassXC
+Add `key_command` to a service instead of running `ai-keys set`. Your Mac runs the command when a session starts and uses what it prints as the key. The VM never sees the key or the command:
+
+```json
+{
+  "sentry": {
+    "url": "https://sentry.io/api/0/organizations/YOUR-ORG",
+    "allow": ["GET /issues/", "GET /issues/*/"],
+    "key_command": ["op", "read", "op://Dev/Sentry/token"]
+  },
+  "github": {
+    "key_command": ["op", "read", "op://Dev/GitHub/token"]
+  }
+}
+```
+
+| Password manager | `key_command` |
+| :--- | :--- |
+| 1Password | `["op", "read", "op://Vault/Item/field"]` |
+| Proton Pass | `["pass-cli", "item", "view", "pass://Vault/Item/field"]` |
+| KeePassXC | `["keepassxc-cli", "show", "-s", "-a", "password", "Documents/Keys.kdbx", "Item"]` |
+
+- **Set up first:** Install the password manager's command-line tool on your Mac, sign in, and try the command in Terminal. KeePassXC was tested with a real database. The 1Password and Proton Pass commands come from their documentation and have not been tested with a real account.
+- **Asks once per service at each start:** The password manager may ask you to unlock. If the command fails, `vault` stops before touching the VM.
+- **No shell:** `~`, `$HOME` and pipes don't work. Relative paths start from your home folder. The command must print only the key.
+- **Runs on your Mac with your permissions:** Never point it at a program or script in a folder that a VM mounts.
+- **GitHub and AI providers:** The `github` entry takes only `key_command`; you still start with `--github owner/repo`. AI provider keys still come only from Keychain.
 
 ---
 

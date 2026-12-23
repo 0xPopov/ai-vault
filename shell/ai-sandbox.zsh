@@ -438,10 +438,13 @@ EOF
   local target_dir="${PWD:A}"
   [[ -z "$custom_name" ]] || _ai_vault_validate_name "$custom_name" || return 1
   _ai_vault_check_safe_dir "$target_dir" "AI Vault" || return 1
+  # Get the service keys here, once: a password manager may need the terminal to ask for a password.
+  local service_keys='{}'
   if (( ${#proxy_args} )); then
     (( use_proxy )) || proxy_args+=(--no-ai-keys)
     use_proxy=1
-    "$AI_VAULT_HOME/bin/ai-proxy" --check "${proxy_args[@]}" || return 1
+    setopt local_options no_xtrace  # `set -x` would print the keys. It is restored when vault returns.
+    service_keys="$("$AI_VAULT_HOME/bin/ai-proxy" --print-service-keys "${proxy_args[@]}")" || return 1
   fi
   _ai_vault_ensure_unlocked || return 1
 
@@ -545,9 +548,11 @@ EOF
     cap_token="ai_cap_$(openssl rand -hex 24)"
     ready_file="$(mktemp "${TMPDIR:-/tmp}/ai-proxy.XXXXXX")"
     rm -f "$ready_file"
-    AI_PROXY_CAP_TOKEN="$cap_token" "$AI_VAULT_HOME/bin/ai-proxy" \
+    # `print` is a builtin, so the keys never appear in process arguments or the environment.
+    print -r -- "$service_keys" | AI_PROXY_CAP_TOKEN="$cap_token" "$AI_VAULT_HOME/bin/ai-proxy" --keys-stdin \
       --bind 127.0.0.1 --port 0 --ready-file "$ready_file" "${proxy_args[@]}" >/dev/null 2>&1 &
     proxy_pid=$!
+    service_keys=""
 
     if _ai_proxy_wait_ready "$ready_file" "$proxy_pid"; then
       local proxy_port providers_csv

@@ -41,6 +41,7 @@ class ProviderSpec:
     auth_prefix: str
     allowed_routes: Tuple[Tuple[str, re.Pattern], ...]
     basic_user: str = ""
+    key_command: Tuple[str, ...] = ()
 
 
 PROVIDERS: Dict[str, ProviderSpec] = {
@@ -128,15 +129,16 @@ def make_service(name: str, item: dict) -> ProviderSpec:
     if not re.fullmatch(r"[a-z][a-z0-9-]{0,30}", name) or name in PROVIDERS:
         raise ValueError("invalid or reserved name")
     if not isinstance(item, dict) or not {"url", "allow"} <= set(item) <= {
-        "url", "allow", "header", "prefix", "basic_user"
+        "url", "allow", "header", "prefix", "basic_user", "key_command"
     }:
-        raise ValueError("needs url and allow; optional: header, prefix, basic_user")
+        raise ValueError("needs url and allow; optional: header, prefix, basic_user, key_command")
     allow = item["allow"]
-    texts = [v for k, v in item.items() if k != "allow"]
-    if not isinstance(allow, list) or not allow or not all(
-        isinstance(v, str) and v.isprintable() for v in texts + allow
+    command = item.get("key_command", ["unused"])
+    texts = [v for k, v in item.items() if k not in ("allow", "key_command")]
+    if not all(isinstance(v, list) and v for v in (allow, command)) or not all(
+        isinstance(v, str) and v.isprintable() for v in texts + allow + command
     ):
-        raise ValueError("values must be plain text and allow must be a non-empty list")
+        raise ValueError("values must be plain text; allow and key_command must be non-empty lists")
     url = urllib.parse.urlsplit(item["url"])
     if (
         url.scheme != "https" or not url.hostname or "@" in url.netloc
@@ -169,32 +171,64 @@ def make_service(name: str, item: dict) -> ProviderSpec:
         else item.get("prefix", "" if "header" in item else "Bearer "),
         allowed_routes=tuple(routes),
         basic_user=item.get("basic_user", ""),
+        key_command=tuple(item.get("key_command", ())),
     )
 
 
 def load_services(github_repo: str, names: List[str], path: str) -> Dict[str, ProviderSpec]:
     """Only services requested for this session are enabled."""
     services: Dict[str, ProviderSpec] = {}
+    config = {}
+    if names or (github_repo and os.path.exists(path)):
+        with open(path, encoding="utf-8") as fh:
+            config = json.load(fh)
+        if not isinstance(config, dict):
+            raise ValueError(f"{path} must contain a JSON object")
     if github_repo:
         if not re.fullmatch(r"[A-Za-z0-9-]+/(?!\.{1,2}$)[A-Za-z0-9._-]+", github_repo):
             raise ValueError("--github needs owner/repo")
+        extra = config.get("github", {})
+        if not isinstance(extra, dict) or not set(extra) <= {"key_command"}:
+            raise ValueError("service 'github' is built in and takes only key_command")
         services["github"] = make_service(
             "github",
-            {"url": f"https://api.github.com/repos/{github_repo}", "allow": GITHUB_ALLOW},
+            {"url": f"https://api.github.com/repos/{github_repo}", "allow": GITHUB_ALLOW, **extra},
         )
-    if names:
-        with open(path, encoding="utf-8") as fh:
-            config = json.load(fh)
-        for name in names:
-            if name == "github":
-                raise ValueError("github is built in; use --github owner/repo or another name")
-            if not isinstance(config, dict) or name not in config:
-                raise ValueError(f"service '{name}' is not in {path}")
-            try:
-                services[name] = make_service(name, config[name])
-            except ValueError as exc:
-                raise ValueError(f"service '{name}': {exc}") from None
+    for name in names:
+        if name == "github":
+            raise ValueError("github is built in; use --github owner/repo or another name")
+        if name not in config:
+            raise ValueError(f"service '{name}' is not in {path}")
+        try:
+            services[name] = make_service(name, config[name])
+        except ValueError as exc:
+            raise ValueError(f"service '{name}': {exc}") from None
     return services
+
+
+def load_service_key(spec: ProviderSpec) -> str:
+    """Get a service key from its key_command, or from Keychain if it has none."""
+    if not spec.key_command:
+        key = load_keychain_secret(spec.env_var)
+        if not key:
+            raise ValueError(f"no key. Run: ai-keys set {spec.name}")
+        return key
+    # No shell. stdin and stderr stay on the terminal, so a password manager can ask to unlock.
+    # Starting in the home folder keeps project files out of relative paths.
+    try:
+        result = subprocess.run(
+            spec.key_command, stdout=subprocess.PIPE, cwd=os.path.expanduser("~"), timeout=120
+        )
+    except subprocess.TimeoutExpired:
+        raise ValueError(f"key_command for '{spec.name}' took longer than 2 minutes") from None
+    except OSError as exc:
+        raise ValueError(f"key_command for '{spec.name}': {exc}") from None
+    if result.returncode:
+        raise ValueError(f"key_command for '{spec.name}' failed (exit {result.returncode})")
+    key = result.stdout.strip()
+    if not re.fullmatch(rb"[ -~]+", key):
+        raise ValueError(f"key_command for '{spec.name}' must print only the key, on one line")
+    return key.decode()
 
 
 HOP_BY_HOP_HEADERS = frozenset(
@@ -626,7 +660,12 @@ def main() -> int:
         "--no-ai-keys", action="store_true", help="Do not load AI provider keys"
     )
     parser.add_argument(
-        "--check", action="store_true", help="Check the selected services and their keys, then exit"
+        "--print-service-keys",
+        action="store_true",
+        help="Check the selected services, print their keys as JSON for --keys-stdin, then exit",
+    )
+    parser.add_argument(
+        "--keys-stdin", action="store_true", help="Read the service keys as JSON from stdin"
     )
     parser.add_argument("--verbose", action="store_true", help="Log requests to stderr")
     args = parser.parse_args()
@@ -637,23 +676,26 @@ def main() -> int:
     )
     try:
         services = load_services(args.github, args.service, services_file)
+        keys = json.load(sys.stdin) if args.keys_stdin else {
+            name: load_service_key(spec) for name, spec in services.items()
+        }
     except (OSError, ValueError) as exc:
         sys.stderr.write(f"[ai-proxy] Error: {exc}\n")
         return 1
+    except KeyboardInterrupt:
+        return 130
+    if args.print_service_keys:
+        print(json.dumps(keys))
+        return 0
     providers.update(services)
 
     secrets: Dict[str, str] = {}
     for prov_name, spec in providers.items():
-        val = load_keychain_secret(spec.env_var)
+        val = keys[prov_name] if prov_name in services else load_keychain_secret(spec.env_var)
         if val and spec.basic_user:
             val = base64.b64encode(f"{spec.basic_user}:{val}".encode()).decode()
         if val:
             secrets[prov_name] = val
-        elif prov_name in services:
-            sys.stderr.write(f"[ai-proxy] Error: no key. Run: ai-keys set {prov_name}\n")
-            return 1
-    if args.check:
-        return 0
 
     cap_token = os.environ.get(args.token_env, "").strip()
     if not cap_token or len(cap_token) < 16:
