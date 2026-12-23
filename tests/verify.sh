@@ -17,10 +17,11 @@ zsh -n "$REPO_ROOT/shell/ai-sandbox.zsh" && pass "shell/ai-sandbox.zsh syntax" |
 bash -n "$REPO_ROOT/bin/ai-sandbox" && pass "bin/ai-sandbox syntax" || fail "bin/ai-sandbox syntax"
 bash -n "$REPO_ROOT/install.sh" && pass "install.sh syntax" || fail "install.sh syntax"
 python3 -m py_compile "$REPO_ROOT/bin/ai-proxy" && pass "bin/ai-proxy Python compile" || fail "bin/ai-proxy Python compile"
+python3 -m py_compile "$REPO_ROOT/bin/ai-vault-stage.py" && pass "stage helper Python compile" || fail "stage helper Python compile"
 jq empty "$REPO_ROOT/iterm2/ai-sandbox.json" && pass "iterm2/ai-sandbox.json valid JSON" || fail "iterm2/ai-sandbox.json valid JSON"
 
 python3 "$REPO_ROOT/tests/verify-rsync.py" && pass "rsync version boundaries" || fail "rsync version boundaries"
-for check in lazy-rsync tmp-return return; do
+for check in lazy-rsync tmp-return copy pull excludes rebind; do
   zsh "$REPO_ROOT/tests/verify-$check.zsh" && pass "$check regression" || fail "$check regression"
 done
 zsh "$REPO_ROOT/tests/verify-lock.zsh" && pass "lock regression" || fail "lock regression"
@@ -240,10 +241,10 @@ if [[ -d "${AI_VAULT_VOL:-/Volumes/AIVault}" ]]; then
     [[ \"\$ros\" == \"true\" ]]
 
     # Test vault-pull: brings newfile.txt, excludes .git/hooks/pre-push!
-    pdir=\"\$tdir/staged-pull\"
+    pdir=\"\$tdir/.vault-pull-test\"
     vault-pull \"\$pdir\"
-    [[ -f \"\$pdir/newfile.txt\" ]]
-    [[ ! -e \"\$pdir/.git\" ]]
+    [[ -f \"\$pdir/files/newfile.txt\" ]]
+    [[ ! -e \"\$pdir/files/.git\" ]]
     [[ ! -e \"\$tdir/newfile.txt\" ]]
 
     # Test live-mount .git/hooks tamper warning
