@@ -44,7 +44,7 @@ flowchart LR
    - Guests receive only an ephemeral 256-bit **capability token** and can only call strictly allowlisted inference endpoints (`POST /v1/messages`, `/v1/responses`, `/v1/chat/completions`, Gemini `:generateContent`/`:streamGenerateContent`). Admin/billing/file/discovery routes return `403`.
 3. **Copy-and-Pull Mode for Untrusted Repos (`--copy` + `vault-pull`)**
    - `oc --copy` / `vault --copy` boots with `--mount-none` and rsyncs `$PWD` into `/workspace`.
-   - `vault-pull` pulls changes back via rsync with safe links, Git metadata exclusions and special-file filtering into a staging directory with a `diff -rq` summary before you merge.
+   - `vault-pull` pulls changes back via rsync with safe links, Git metadata exclusions and special-file filtering into a staging directory with a checksum-based rsync preview before you merge.
 4. **Sub-Second Throwaway MicroVMs (`ai-tmp`)**
    - Powered by **Apple `container`** (1 container = 1 hardware microVM, `--rm` destroyed on exit).
    - Zero host file access by default, live `$PWD` with `ai-tmp .`, or isolated copy with `ai-tmp --copy`.
@@ -103,7 +103,7 @@ oc --shared               # Opt into a single shared 'vault' VM instead of per-p
 # Untrusted repo mode (ZERO host mounts)
 oc --copy                 # Copies $PWD -> /workspace inside VM with --mount-none
 vault-pull                # Pulls non-.git changes into ./.vault-pull-<ts> + shows diff
-vault-pull --apply        # Syncs non-.git changes into $PWD (--safe-links)
+vault-pull --apply <stage> # Applies that reviewed local staging copy; never re-fetches the VM
 
 # Lifecycle
 vault-ls                  # List all Vault VMs, status, resources, and mount paths
@@ -140,6 +140,99 @@ Run the automated security & isolation test suite:
 ```
 
 See [docs/architecture.md](docs/architecture.md) for the full threat model, trust zones, and proxy route allowlist.
+
+### Persistent copy workspace
+
+Use `vault --copy` or `oc --copy` to reconnect without exposing the host folder.
+Switching from a marked copy to a writable live mount requires `vault --rebind`
+or `oc --rebind`, even when the VM is stopped. Stop agent work first. A running VM
+will restart. Later plain entries reuse the live mount. Legacy copies without
+`.copy-source` are **not protected** by this check.
+
+`vault --copy` copies only once per VM. Later entries preserve guest edits,
+new files and deletions. A different source directory is refused. Initialization
+uses a per-VM host lock; concurrent entry fails safely and can be retried.
+An interrupted copy or a legacy unmarked workspace is never overwritten.
+Use `vault --refresh-copy` to explicitly replace it: stop all agents first,
+then type `REPLACE` at the interactive prompt. The old workspace is moved to
+`/workspace-backup.XXXXXX/workspace` in the guest before copying. Archives consume
+guest disk space and must be reviewed and removed manually. A stale `.copy-lock`
+inside the VM's host-side Lima directory requires manual inspection before removal.
+Existing pre-upgrade `/workspace` copies require this explicit archive/refresh migration.
+The lock covers initialization, not agent edits or general VM lifecycle operations.
+
+### Review and apply a frozen pull
+
+`vault-pull` creates a private staging bundle with `files/` and `receipt.json`.
+Pull checks host content against the baseline before sealing. A divergent host
+leaves an unsealed snapshot for manual merge; automatic apply is refused.
+Review `files/` and the printed rsync change summary, then explicitly supply that
+bundle to `vault-pull --apply <stage>`. Apply works offline and never fetches new
+guest changes. A content/mode/link fingerprint refuses staging edits after preview
+and a receipt binds the bundle to the original host directory and copy generation. Pull again for a
+new snapshot. Existing staging directories are refused. Both apply modes compare
+transferable host content against a host-owned baseline captured at initial copy
+(or the previous successful apply). Newer host edits cause a refusal, including
+edits made before pull. Keep the stage for manual merge, or stop agents and use
+archive/refresh. No project Git commands or filters are executed. The baseline
+is one extra filtered project copy under the VM's encrypted host Lima state;
+a successful apply advances it from the reviewed stage and rotates a random
+`.copy-generation` identifier. A refresh rotates that identifier even for identical
+content; old stages are invalidated without hashing the whole baseline. Legacy copies without
+this baseline/generation require refresh before automatic application. Apply needs this
+host state mounted, but never needs a running VM. The receipt detects accidents; it is not a security boundary
+against another process running as the host user. `.git` files/directories and
+the root `.vaultignore` are never applied. The retained stage prints a cleanup command.
+
+If the host write succeeded but baseline advancement failed, retry the same
+reviewed stage with the same flags. If the host already contains that result,
+apply repairs the baseline and rotates the generation. If host files differ from
+both the baseline and stage, it refuses and lists the first 20 differing paths
+plus the total count. Partial host writes that do not match either tree still
+require manual recovery. Stop external writers before apply/refresh.
+
+Empty directories are not treated as host content changes. Baseline snapshots
+prune them; explicit deletion application can remove empty directories. Protected
+excluded children (for example xcuserdata) remain protected. FIFO/device/socket
+entries are not imported by pull; the validator names unsupported staged entries.
+
+### Copy/pull exclusions
+
+Persistent VM copy and pull use `config/copy-excludes`: common `.env` files,
+credential locations, private key extensions, `.git/config`, hooks/worktrees,
+generated directories and old `.vault-pull-*` bundles are excluded. These are
+filename rules, not secret detection; inspect your project before transfer.
+Secrets embedded in source or Git history can still be copied. `.git` history is
+copied initially but is never pulled back. `.env.example` is also excluded.
+Add exclusion patterns to `.vaultignore`. Filter-control lines (`!`, `+ ...`,
+`- ...`) and a symlink `.vaultignore` are refused before transfer. This file is
+host-controlled and never pulled from the guest. Initial copies report excluded
+entry counts (directories count once); run `vault-copy-excludes` for details.
+Generated `/build/`, `/dist/`, `/.build/`, `/DerivedData/` exclusions are root-only;
+`node_modules/` is excluded at any depth. `.DS_Store` and Xcode `xcuserdata/` are ignored. `.key` and `.pem`
+are intentionally not blanket-excluded: Keynote files and certificate test fixtures
+may be source. Add your own patterns for private keys using these extensions.
+Signing files `*.p8`, `*.p12`, `*.mobileprovision` and `.git-credentials` are excluded.
+Excluding `.git/config` removes remotes/local settings; repositories requiring
+`extensions.*` may not open correctly in the guest. Configure a guest repository
+manually if needed; never automatically import guest Git metadata.
+Excluded files are also protected during pull application. To intentionally move
+an excluded file, review and copy it manually rather than disabling all defaults.
+These rules currently cover persistent `vault` copy/pull, not `ai-tmp`.
+Updating these exclusions can change the transferable set for existing VMs and
+cause a baseline conflict. Review the named paths, manually merge any pending work,
+then explicitly archive/refresh; do not silently adopt a new baseline.
+
+### Explicit deletion application
+
+Pull previews include `*deleting` lines. Plain `--apply <stage>` keeps host-only
+files. Use `vault-pull --apply --delete <stage>` only after reviewing the deletion
+list. This explicit flag enables rsync deletion with `.git`, defaults and project
+exclusions protected. Both the deletion preview and the host content baseline must still
+match; otherwise pull and review again. Stop host editors/builds
+before application: these checks do not lock other host processes. Staging bundles
+inside the project must be top-level `.vault-pull-*` directories, protected from
+their own deletion. Custom bundles outside the project may use other names.
 
 ### Host rsync prerequisite
 

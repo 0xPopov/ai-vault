@@ -1,0 +1,136 @@
+#!/bin/zsh
+set -eu
+source "${0:A:h:h}/shell/ai-sandbox.zsh"
+AI_VAULT_RSYNC=$("$AI_VAULT_HOME/bin/ai-sandbox" rsync-path)
+tmp=$(mktemp -d)
+tmp=${tmp:A}
+trap 'rm -rf "$tmp"' EXIT
+AI_VAULT_VOL="$tmp/volume"
+AI_VAULT_LIMA="$tmp/lima"
+state="$AI_VAULT_LIMA/test-vm"
+mkdir -p "$AI_VAULT_VOL" "$state/.copy-baseline" "$tmp/host/.git" "$tmp/guest/.git" "$tmp/guest/sub"
+touch "$state/ssh.config"
+print reviewed > "$tmp/guest/file"
+print private > "$tmp/guest/.git/config"
+print 'gitdir: ../evil' > "$tmp/guest/sub/.git"
+print guest-control > "$tmp/guest/.vaultignore"
+ln -s /etc/passwd "$tmp/guest/escape"
+mkfifo "$tmp/guest/dev.pipe"
+python3 - "$tmp/guest" <<'PYSOCKET'
+import os, socket, sys
+os.chdir(sys.argv[1])
+s = socket.socket(socket.AF_UNIX)
+s.bind('dev.sock')
+s.close()
+PYSOCKET
+print local-only > "$tmp/host/.vaultignore"
+print original > "$tmp/host/file"
+print removed-in-guest > "$tmp/host/obsolete"
+print host-secret > "$tmp/host/.env"
+print history > "$tmp/host/.git/config"
+mkdir -p "$tmp/host/App.xcodeproj/project.xcworkspace"
+print -r -- "$tmp/host" > "$state/.copy-source"
+python3 "$AI_VAULT_HOME/bin/ai-vault-stage.py" rotate "$state"
+local -a reply
+_ai_vault_transfer_filters "$tmp/host"
+command "$AI_VAULT_RSYNC" -rlp --prune-empty-dirs --exclude='.git' "${reply[@]}" "$tmp/host/" "$state/.copy-baseline/"
+integer fail_baseline=0
+_ai_vault_rsync() {
+  local -a args=("$@")
+  local n
+  for (( n=1; n<=${#args}; n++ )); do
+    [[ "${args[n]}" != 'lima-test-vm:/workspace/' ]] || args[n]="$tmp/guest/"
+  done
+  if (( fail_baseline )) && [[ "${args[1]}" == -rlpc && "${args[-1]}" == "$state/.copy-baseline/" ]]; then
+    # Simulate a PARTIAL baseline write, not merely refusal before any write.
+    cp "$tmp/stage2/files/file" "$state/.copy-baseline/file"
+    fail_baseline=0
+    return 1
+  fi
+  command "$AI_VAULT_RSYNC" "${args[@]}"
+}
+cd "$tmp/host"
+# Crucial: the host changed BEFORE pull, long after initial copy.
+print host-edited-after-copy > file
+if vault-pull --name test-vm "$tmp/diverged"; then exit 1; fi
+[[ -d "$tmp/diverged/files" && ! -e "$tmp/diverged/receipt.json" ]]
+print original > file
+# Missing during pull, restored before apply: no sealed receipt may exist.
+command unlink obsolete
+if vault-pull --name test-vm "$tmp/missing"; then exit 1; fi
+print removed-in-guest > obsolete
+[[ ! -e "$tmp/missing/receipt.json" ]]
+if vault-pull --apply --delete "$tmp/missing"; then exit 1; fi
+vault-pull --name test-vm "$tmp/stage"
+print host-edited-after-copy > file
+[[ ! -e "$tmp/stage/files/dev.pipe" && ! -e "$tmp/stage/files/dev.sock" ]]
+[[ ! -e "$tmp/stage/files/.git" && ! -L "$tmp/stage/files/escape" ]]
+[[ ! -e "$tmp/stage/files/sub/.git" && ! -e "$tmp/stage/files/.vaultignore" ]]
+print 'gitdir: ../evil' > "$tmp/stage/files/sub/.git"
+if python3 "$AI_VAULT_HOME/bin/ai-vault-stage.py" check "$tmp/stage" "$tmp/host"; then exit 1; fi
+command unlink "$tmp/stage/files/sub/.git"
+print metadata > "$tmp/stage/files/sub/.GIT"
+if python3 "$AI_VAULT_HOME/bin/ai-vault-stage.py" check "$tmp/stage" "$tmp/host"; then exit 1; fi
+command unlink "$tmp/stage/files/sub/.GIT"
+if vault-pull --apply "$tmp/stage" 2> "$tmp/conflict"; then exit 1; fi
+grep -q file "$tmp/conflict"
+if vault-pull --apply --delete "$tmp/stage"; then exit 1; fi
+[[ "$(cat file)" == host-edited-after-copy && -f obsolete ]]
+print original > file
+print later-guest-change > "$tmp/guest/file"
+limactl() { print -u2 'Unexpected Lima call'; return 1; }
+_ai_vault_ensure_unlocked() { return 1; }
+# Noise outside the transfer set must not cause a false conflict.
+mkdir -p App.xcodeproj/project.xcworkspace/xcuserdata/me
+print xcode-generated > App.xcodeproj/project.xcworkspace/xcuserdata/me/state
+print finder > .DS_Store
+mkdir node_modules
+print generated > node_modules/file
+vault-pull --apply "$tmp/stage"
+[[ "$(cat file)" == reviewed && -f obsolete && -f .env && -f .git/config ]]
+[[ "$(cat .vaultignore)" == local-only ]]
+# Baseline advanced, so a second pull/apply remains usable without host Git commits.
+_ai_vault_ensure_unlocked() { return 0; }
+vault-pull --name test-vm "$tmp/stage2"
+fail_baseline=1
+before_generation=$(cat "$state/.copy-generation")
+if vault-pull --apply --delete "$tmp/stage2"; then exit 1; fi
+[[ "$(cat file)" == later-guest-change && ! -e obsolete ]]
+[[ "$(cat "$state/.copy-generation")" == "$before_generation" ]]
+[[ "$(cat "$state/.copy-baseline/file")" == later-guest-change && -f "$state/.copy-baseline/obsolete" ]]
+if vault-pull --apply "$tmp/stage2" > "$tmp/wrong-flags" 2>&1; then exit 1; fi
+[[ "$(cat "$state/.copy-generation")" == "$before_generation" ]]
+grep -q 'SAME flags' "$tmp/wrong-flags"
+vault-pull --apply --delete "$tmp/stage2" > "$tmp/recovery"
+grep -q 'recovering the baseline' "$tmp/recovery"
+[[ "$(cat "$state/.copy-generation")" != "$before_generation" ]]
+[[ "$(cat file)" == later-guest-change && ! -e obsolete && -f .env && -f .git/config ]]
+if vault-pull --apply "$tmp/stage"; then exit 1; fi
+if vault-pull --apply; then exit 1; fi
+print modified-after-preview > "$tmp/stage2/files/file"
+if vault-pull --apply "$tmp/stage2"; then exit 1; fi
+# Malformed/obsolete and symlink receipts fail without tracebacks.
+command unlink "$tmp/stage2/receipt.json"
+ln -s "$tmp/missing-receipt" "$tmp/stage2/receipt.json"
+if python3 "$AI_VAULT_HOME/bin/ai-vault-stage.py" check "$tmp/stage2" "$tmp/host" 2> "$tmp/error"; then exit 1; fi
+grep -q 'Symlink receipt' "$tmp/error"
+command unlink "$tmp/stage2/receipt.json"
+printf '{}' > "$tmp/stage2/receipt.json"
+if python3 "$AI_VAULT_HOME/bin/ai-vault-stage.py" check "$tmp/stage2" "$tmp/host" 2> "$tmp/error"; then exit 1; fi
+! grep -q Traceback "$tmp/error"
+vault-pull --name test-vm "$tmp/stage3"
+# Equivalent content after refresh must still invalidate stages from the old generation.
+python3 "$AI_VAULT_HOME/bin/ai-vault-stage.py" rotate "$state"
+if vault-pull --apply "$tmp/stage3"; then exit 1; fi
+ln -s .git/hooks "$tmp/guest/metadata-link"
+if vault-pull --name test-vm "$tmp/stage4"; then exit 1; fi
+command unlink "$tmp/guest/metadata-link"
+mv "$tmp/guest/file" "$tmp/guest/File"
+vault-pull --name test-vm "$tmp/stage5"
+vault-pull --apply --delete "$tmp/stage5"
+python3 - <<'PYCASE'
+from pathlib import Path
+assert 'File' in [p.name for p in Path.cwd().iterdir()]
+assert Path('File').read_text().strip() == 'later-guest-change'
+PYCASE
+print 'PASS: initial-copy conflicts blocked in both apply modes; noise ignored; second pull, deletions, controls and snapshot checks safe'

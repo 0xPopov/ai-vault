@@ -135,6 +135,149 @@ _ai_vault_ensure_unlocked() {
   fi
 }
 
+# Defaults always precede optional project-specific rsync exclusion rules.
+_ai_vault_transfer_filters() {
+  reply=(--exclude-from="$AI_VAULT_HOME/config/copy-excludes")
+  [[ ! -L "$1/.vaultignore" ]] || { echo "Refusing symlink .vaultignore." >&2; return 1; }
+  if [[ -f "$1/.vaultignore" ]]; then
+    python3 - "$1/.vaultignore" <<'PYIGNORE' || return 1
+from pathlib import Path
+import sys
+for line in Path(sys.argv[1]).read_text().splitlines():
+    line = line.strip()
+    if line == '!' or line.startswith(('+ ', '- ')):
+        sys.exit('.vaultignore accepts exclusion patterns only; filter-control syntax is forbidden')
+PYIGNORE
+    reply+=(--filter="merge,- $1/.vaultignore")
+  fi
+}
+
+# Dry-run only: report excluded entries without copying their contents.
+vault-copy-excludes() {
+  AI_VAULT_RSYNC="${AI_VAULT_RSYNC:-}" "$AI_VAULT_HOME/bin/ai-sandbox" check-rsync || return 1
+  local source_dir="${PWD:A}" empty report
+  local -a reply
+  _ai_vault_check_safe_dir "$source_dir" "exclusion preview" || return 1
+  _ai_vault_transfer_filters "$source_dir" || return 1
+  empty=$(mktemp -d) || return 1
+  {
+    report=$(_ai_vault_rsync -nr --debug=FILTER2 "${reply[@]}" "$source_dir/" "$empty/") || return 1
+    if [[ "${1:-}" == --count ]]; then
+      print -r -- "$report" | awk '/hiding (file|directory)/ {n++} END {printf "Excluded entries: %d (directories count once). Inspect with vault-copy-excludes.\n", n}'
+    else
+      print -r -- "$report"
+    fi
+  } always {
+    rmdir "$empty"
+  }
+}
+
+# Compare contents/modes/links, ignoring timestamp-only bookkeeping changes.
+_ai_vault_content_delta() {
+  setopt localoptions pipefail
+  _ai_vault_rsync -rlpcni --info=nonreg0 --out-format="%i %n%L" "$@" | awk '
+    /^cannot delete non-empty directory:/ { next }
+    /^\*deleting .*\/$/ { next }
+    substr($0,1,1) != "." || substr($0,3,2) != ".." || substr($0,6,6) !~ /^\.*$/ { print }
+  '
+}
+
+# Compare only transferable content; never consult or execute project Git config.
+_ai_vault_check_host_base() {
+  local target="$1" baseline="$2" delta
+  local -a reply
+  [[ -d "$baseline" && ! -L "$baseline" ]] || {
+    echo "Missing copy baseline; archive/refresh the workspace before applying." >&2; return 1
+  }
+  _ai_vault_transfer_filters "$target" || return 1
+  delta=$(_ai_vault_content_delta --prune-empty-dirs --delete --safe-links --exclude='.git' --exclude='.[gG][iI][tT]' "${reply[@]}" \
+    "$target/" "$baseline/") || return 1
+  [[ -z "$delta" ]] || {
+    local -a changes=("${(@f)delta}")
+    print -ru2 -- "Direction: host -> baseline; deleting means absent on host, new means added on host."
+    print -ru2 -- "Host differences (${#changes} entries; first 20):"
+    print -rl -- "${changes[@]:0:20}" >&2
+    echo "Host content changed since copy/last apply. Keep the stage for manual merge, or archive/refresh the guest." >&2
+    return 1
+  }
+}
+
+# Serialize initial copies on the host; never merge over an existing workspace.
+_ai_vault_copy_workspace() {
+  AI_VAULT_RSYNC="${AI_VAULT_RSYNC:-}" "$AI_VAULT_HOME/bin/ai-sandbox" check-rsync || return 1
+  local vm="$1" source_dir="$2" refresh="${3:-0}"
+  local state="$AI_VAULT_LIMA/$vm" lock="$AI_VAULT_LIMA/$vm/.copy-lock"
+  local marker="$state/.copy-source" baseline_pending="" reply
+  mkdir "$lock" 2>/dev/null || {
+    echo "Copy initialization is locked at $lock. Retry later; inspect stale locks manually." >&2
+    return 1
+  }
+  {
+    if [[ -f "$marker" ]] && (( ! refresh )); then
+      [[ "$(cat "$marker")" == "$source_dir" ]] || {
+        echo "Workspace belongs to another project; use a different --name." >&2
+        return 1
+      }
+      echo "Reusing $vm:/workspace; host files are not copied again."
+      return 0
+    fi
+    (cd "$source_dir" && vault-copy-excludes --count) || return 1
+    baseline_pending=$(mktemp -d "$state/.copy-baseline-XXXXXXXX") || return 1
+    local -a reply copy_filters
+    _ai_vault_transfer_filters "$source_dir" || return 1
+    copy_filters=("${reply[@]}")
+    _ai_vault_rsync -rlp --prune-empty-dirs --safe-links --exclude='.git' --exclude='.[gG][iI][tT]' "${copy_filters[@]}" \
+      "$source_dir/" "$baseline_pending/" || return 1
+    if (( refresh )); then
+      [[ -t 0 ]] || { echo "--refresh-copy requires interactive confirmation." >&2; return 1; }
+      read -r 'reply?Stop agents first. Archive the guest workspace and replace it from the host? Type REPLACE: '
+      [[ "$reply" == REPLACE ]] || return 1
+      # Keep the entire old workspace, including unpulled files, in the guest.
+      LIMA_HOME="$AI_VAULT_LIMA" limactl shell "$vm" bash -lc '
+        set -e
+        if [ -e /workspace ] || [ -L /workspace ]; then
+          backup=$(sudo mktemp -d /workspace-backup.XXXXXX)
+          sudo mv /workspace "$backup/workspace"
+          echo "Previous workspace archived at $backup/workspace"
+        fi' || return 1
+      rm -f "$marker" || return 1
+    fi
+    # Existing unmarked workspaces (legacy or interrupted copy) are never overwritten.
+    LIMA_HOME="$AI_VAULT_LIMA" limactl shell "$vm" bash -lc '
+      set -e
+      if [ -e /workspace ] || [ -L /workspace ]; then
+        echo "Existing uninitialized workspace: use --refresh-copy to archive it first." >&2
+        exit 1
+      fi
+      sudo mkdir /workspace
+      sudo chown "$(id -u):$(id -g)" /workspace' || return 1
+    _ai_vault_rsync -az --safe-links "${copy_filters[@]}" \
+      -e "ssh -F \"$state/ssh.config\"" \
+      "$source_dir/" "lima-${vm}:/workspace/" || return 1
+    _ai_vault_check_host_base "$source_dir" "$baseline_pending" || return 1
+    python3 - "$baseline_pending" "$state/.copy-baseline" <<'PYBASE' || return 1
+from pathlib import Path
+import shutil, sys
+source, target = map(Path, sys.argv[1:])
+if target.is_symlink():
+    sys.exit('Refusing symlink baseline')
+if target.exists():
+    shutil.rmtree(target)
+source.rename(target)
+PYBASE
+    python3 "$AI_VAULT_HOME/bin/ai-vault-stage.py" rotate "$state" || return 1
+    print -r -- "$source_dir" > "$marker" || return 1
+  } always {
+    if [[ -n "$baseline_pending" && -d "$baseline_pending" ]]; then
+      python3 - "$baseline_pending" <<'PYCLEAN'
+import shutil, sys
+shutil.rmtree(sys.argv[1])
+PYCLEAN
+    fi
+    rmdir "$lock"
+  }
+}
+
 # ============================================================
 # 1. ENCRYPTED PERSISTENT VAULT VMs (Per-Project Lima + Rosetta)
 # ============================================================
@@ -147,13 +290,14 @@ _ai_vault_ensure_unlocked() {
 #     --rebind        Stop & rebind VM if currently mounted to a different mode/dir
 #     --no-proxy      Disable host-side credential proxy for this session
 vault() {
-  local copy_mode=0 rebind=0 use_proxy=1
+  local copy_mode=0 rebind=0 use_proxy=1 refresh_copy=0
   local mode="$AI_VAULT_MODE"
   local custom_name=""
 
   while (( $# > 0 )); do
     case "$1" in
       --copy)     copy_mode=1; shift ;;
+      --refresh-copy) copy_mode=1; refresh_copy=1; shift ;;
       --shared)   mode="shared"; shift ;;
       --project)  mode="project"; shift ;;
       --rebind)   rebind=1; shift ;;
@@ -171,10 +315,11 @@ vault() {
 Usage: vault [options] [command...]
 
 Options:
-  --copy           Zero host mounts; rsync $PWD into /workspace (use vault-pull to review changes)
+  --copy           Initialize /workspace once; later entries preserve guest changes
+  --refresh-copy   Confirm replacement; archives the entire old guest workspace first
   --name <name>    Use a specific VM instance name (run multiple agents on the same project)
   --shared         Use the single shared 'vault' VM instead of a per-project VM
-  --rebind         Restart VM if currently bound to a different folder or mount mode
+  --rebind         Switch folders or mount modes. Required to leave a marked copy for a writable host mount
   --no-proxy       Skip host-side credential-injecting reverse proxy
 
 Examples:
@@ -240,6 +385,13 @@ EOF
     desired_mount="$target_dir"
   fi
 
+  # Never switch an isolated copy to a writable host mount implicitly.
+  if (( ! rebind )) && [[ -z "$current_mount" && -n "$desired_mount" &&
+        -e "$AI_VAULT_LIMA/$vm_name/.copy-source" ]]; then
+    echo "VM '$vm_name' holds an isolated copy. Use 'vault --copy' to continue, or 'vault --rebind' to mount $target_dir read-write." >&2
+    return 1
+  fi
+
   if [[ "$vm_status" == "Running" && "$current_mount" != "$desired_mount" ]]; then
     if (( rebind )) || [[ -z "$current_mount" && -n "$desired_mount" ]]; then
       echo "Rebinding VM '$vm_name'..."
@@ -266,14 +418,8 @@ EOF
   local workdir="$target_dir"
   local ssh_cfg="$AI_VAULT_LIMA/$vm_name/ssh.config"
   if (( copy_mode )); then
-    AI_VAULT_RSYNC="${AI_VAULT_RSYNC:-}" "$AI_VAULT_HOME/bin/ai-sandbox" check-rsync || return 1
     workdir="/workspace"
-    LIMA_HOME="$AI_VAULT_LIMA" limactl shell "$vm_name" bash -lc \
-      'sudo mkdir -p /workspace && sudo chown "$(id -u):$(id -g)" /workspace' >/dev/null || return 1
-    echo "Copying $target_dir -> $vm_name:/workspace (zero host mounts)..."
-    _ai_vault_rsync -az --delete --exclude='.git/hooks/' \
-      -e "ssh -F \"$ssh_cfg\"" \
-      "$target_dir/" "lima-${vm_name}:/workspace/" || return 1
+    _ai_vault_copy_workspace "$vm_name" "$target_dir" "$refresh_copy" || return 1
   fi
 
   # Snapshot .git/config & .git/hooks before live-mount session
@@ -363,7 +509,7 @@ oc() {
   local -a vflags=()
   while (( $# > 0 )); do
     case "$1" in
-      --copy|--shared|--project|--rebind|--no-proxy)
+      --copy|--refresh-copy|--shared|--project|--rebind|--no-proxy)
         vflags+=("$1"); shift ;;
       --name)
         vflags+=("$1" "${2:-}"); shift 2 ;;
@@ -376,60 +522,100 @@ oc() {
 # Pull changes safely from copy-mode /workspace (excludes .git/ and rejects escaping symlinks)
 vault-pull() {
   AI_VAULT_RSYNC="${AI_VAULT_RSYNC:-}" "$AI_VAULT_HOME/bin/ai-sandbox" check-rsync || return 1
-  local apply=0 mode="$AI_VAULT_MODE" custom_name="" dest_dir=""
+  local apply=0 delete_files=0 mode="$AI_VAULT_MODE" custom_name="" dest_dir=""
   while (( $# > 0 )); do
     case "$1" in
-      --apply)  apply=1; shift ;;
+      --apply) apply=1; shift ;;
+      --delete) delete_files=1; shift ;;
       --shared) mode="shared"; shift ;;
-      --name)   custom_name="${2:-}"; shift 2 ;;
+      --name)
+        [[ -n "${2:-}" ]] || { echo "--name requires a VM name." >&2; return 1; }
+        custom_name="$2"; shift 2 ;;
       -h|--help)
-        echo "Usage: vault-pull [--apply] [--name <vm>] [--shared] [dest-dir]"
-        echo "  Default: pulls /workspace into ./.vault-pull-<timestamp> (excluding .git/) and shows diff."
-        echo "  --apply: syncs non-.git changes directly into \$PWD (with --safe-links)."
-        return 0
-        ;;
-      *) dest_dir="$1"; shift ;;
+        echo "Usage: vault-pull [--name <vm>] [--shared] [new-stage-dir]"
+        echo "       vault-pull --apply [--delete] <reviewed-stage-dir>"
+        return 0 ;;
+      -*) echo "Unknown pull option: $1" >&2; return 1 ;;
+      *)
+        [[ -z "$dest_dir" ]] || { echo "Specify one staging directory." >&2; return 1; }
+        dest_dir="$1"; shift ;;
     esac
   done
-
+  (( ! delete_files || apply )) || { echo "--delete requires --apply and a reviewed stage." >&2; return 1; }
   local target_dir="${PWD:A}"
+  local -a reply copy_filters
+  _ai_vault_transfer_filters "$target_dir" || return 1
+  copy_filters=(--no-specials --no-devices --safe-links --exclude='.git'
+    --exclude='.[gG][iI][tT]' --exclude='/.vaultignore' "${reply[@]}")
+  _ai_vault_check_safe_dir "$target_dir" "vault-pull" || return 1
+  if (( apply )); then
+    [[ -n "$dest_dir" ]] || { echo "--apply requires the reviewed staging directory." >&2; return 1; }
+    local copy_state
+    copy_state=$(python3 "$AI_VAULT_HOME/bin/ai-vault-stage.py" check "$dest_dir" "$target_dir") || return 1
+    local -a delete_args=()
+    (( ! delete_files )) || delete_args=(--delete)
+    if _ai_vault_check_host_base "$target_dir" "$copy_state/.copy-baseline"; then
+      _ai_vault_rsync -ac "${delete_args[@]}" "${copy_filters[@]}" \
+        "${dest_dir:A}/files/" "$target_dir/" || return 1
+    else
+      local pending
+      pending=$(_ai_vault_content_delta "${delete_args[@]}" "${copy_filters[@]}" \
+        "${dest_dir:A}/files/" "$target_dir/") || return 1
+      [[ -z "$pending" ]] || return 1
+      echo "Host already contains this reviewed stage; recovering the baseline update."
+    fi
+    # Advance from the reviewed snapshot, not a possibly concurrently edited host.
+    _ai_vault_rsync -rlpc --prune-empty-dirs "${delete_args[@]}" "${copy_filters[@]}" \
+      "${dest_dir:A}/files/" "$copy_state/.copy-baseline/" || return 1
+    _ai_vault_check_host_base "$target_dir" "$copy_state/.copy-baseline" || {
+      echo "Baseline still differs. Retry this stage with the SAME flags as the first apply; generation unchanged." >&2
+      return 1
+    }
+    python3 "$AI_VAULT_HOME/bin/ai-vault-stage.py" rotate "$copy_state" || return 1
+    echo "Applied the staged copy. Review with git status and git diff."
+    echo "Staging retained; remove after review: rm -r -- ${(q)${dest_dir:A}}"
+    return 0
+  fi
   _ai_vault_ensure_unlocked || return 1
-
   local vm_name
   if [[ -n "$custom_name" ]]; then
+    _ai_vault_validate_name "$custom_name" || return 1
     vm_name="$custom_name"
-  elif [[ "$mode" == "shared" ]]; then
-    vm_name="vault"
+  elif [[ "$mode" == shared ]]; then
+    vm_name=vault
   else
-    vm_name="$("$AI_VAULT_HOME/bin/ai-sandbox" vm-name "$target_dir")"
+    vm_name="$("$AI_VAULT_HOME/bin/ai-sandbox" vm-name "$target_dir")" || return 1
   fi
-
   local ssh_cfg="$AI_VAULT_LIMA/$vm_name/ssh.config"
-  if [[ ! -f "$ssh_cfg" ]]; then
-    echo "VM '$vm_name' is not running or has no ssh.config." >&2
-    return 1
-  fi
-
-  if (( apply )); then
-    echo "Applying changes from $vm_name:/workspace -> $target_dir (excluding .git/, safe links only)..."
-    _ai_vault_rsync -az --safe-links --no-specials --no-devices --exclude='.git' --exclude='.[gG][iI][tT]' \
-      -e "ssh -F \"$ssh_cfg\"" \
-      "lima-${vm_name}:/workspace/" "$target_dir/" || return 1
-    echo "Done. Review with 'git status' and 'git diff'."
+  [[ -f "$ssh_cfg" ]] || { echo "No ssh.config for $vm_name." >&2; return 1; }
+  local pull_dir
+  if [[ -n "$dest_dir" ]]; then
+    pull_dir="${dest_dir:A}"
+    if [[ "$pull_dir" == "$target_dir"/* &&
+          ( "${pull_dir:h}" != "$target_dir" || "${pull_dir:t}" != .vault-pull-* ) ]]; then
+      echo "Inside the project, staging must be a top-level .vault-pull-* directory." >&2
+      return 1
+    fi
+    (umask 077; mkdir "$pull_dir") || return 1
   else
-    local pull_dir="${dest_dir:-$target_dir/.vault-pull-$(date +%Y%m%d-%H%M%S)}"
-    mkdir -p "$pull_dir"
-    echo "Pulling $vm_name:/workspace -> $pull_dir (excluding .git/, safe links only)..."
-    _ai_vault_rsync -az --safe-links --no-specials --no-devices --exclude='.git' --exclude='.[gG][iI][tT]' \
-      -e "ssh -F \"$ssh_cfg\"" \
-      "lima-${vm_name}:/workspace/" "$pull_dir/" || return 1
-    echo ""
-    echo "=== Diff summary (host vs pulled) ==="
-    diff -rq --exclude='.git' --exclude='.vault-pull-*' "$target_dir" "$pull_dir" || true
-    echo ""
-    echo "Staged at: $pull_dir"
-    echo "Run 'vault-pull --apply' to sync non-.git files into $target_dir, or remove the staging dir."
+    pull_dir=$(mktemp -d "$target_dir/.vault-pull-XXXXXXXX") || return 1
   fi
+  mkdir "$pull_dir/files" || return 1
+  _ai_vault_rsync -az "${copy_filters[@]}" \
+    -e "ssh -F \"$ssh_cfg\"" \
+    "lima-${vm_name}:/workspace/" "$pull_dir/files/" || return 1
+  _ai_vault_rsync -anic --delete "${copy_filters[@]}" \
+    "$pull_dir/files/" "$target_dir/" > "$pull_dir/preview.txt" || return 1
+  _ai_vault_check_host_base "$target_dir" "$AI_VAULT_LIMA/$vm_name/.copy-baseline" || {
+    echo "Unsealed snapshot retained for manual merge: $pull_dir/files. No receipt created; automatic apply refused." >&2
+    return 1
+  }
+  python3 "$AI_VAULT_HOME/bin/ai-vault-stage.py" seal "$pull_dir" "$target_dir" "$AI_VAULT_LIMA/$vm_name" || return 1
+  echo "=== Changes in this staged copy ==="
+  cat "$pull_dir/preview.txt"
+  echo "Deletion lines above are preview only. Plain --apply keeps host-only files; add --delete explicitly to remove them."
+  echo "Staged at: $pull_dir"
+  echo "Review files, then run: vault-pull --apply ${(q)pull_dir}"
 }
 
 # List all VMs inside the encrypted Vault
