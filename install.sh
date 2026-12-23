@@ -31,7 +31,7 @@ chmod +x "$REPO_ROOT/bin/ai-proxy" "$REPO_ROOT/bin/ai-sandbox" "$REPO_ROOT/tests
 
 if (( ! SKIP_BREW )); then
   echo "==> Ensuring lima, container, and jq are installed..."
-  for pkg in lima container jq; do
+  for pkg in lima container jq rsync; do
     if ! brew list --formula "$pkg" >/dev/null 2>&1; then
       brew install "$pkg"
     fi
@@ -46,6 +46,8 @@ if (( ! SKIP_BREW )); then
     container system kernel set --recommended
   fi
 fi
+
+"$REPO_ROOT/bin/ai-sandbox" check-rsync || exit 1
 
 if (( ! SKIP_BUILD )); then
   echo "==> Building ai-ephemeral microVM image (Node 22 + OpenCode v2)..."

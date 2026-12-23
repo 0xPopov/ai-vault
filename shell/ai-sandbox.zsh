@@ -10,6 +10,16 @@ export AI_VAULT_VOL="${AI_VAULT_VOL:-/Volumes/AIVault}"
 export AI_VAULT_LIMA="${AI_VAULT_LIMA:-$AI_VAULT_VOL/lima}"
 export AI_VAULT_MODE="${AI_VAULT_MODE:-project}"   # "project" (default) or "shared"
 
+# Resolve lazily so sourcing the integration does not start another process.
+_ai_vault_rsync() {
+  if [[ -z "${AI_VAULT_RSYNC:-}" ]]; then
+    local binary
+    binary=$("$AI_VAULT_HOME/bin/ai-sandbox" rsync-path) || return 1
+    export AI_VAULT_RSYNC="$binary"
+  fi
+  "$AI_VAULT_RSYNC" "$@"
+}
+
 # Hardware-aware VM resource defaults (override via env vars if desired)
 _ai_vault_detect_sizing() {
   local ram_gb
@@ -256,11 +266,12 @@ EOF
   local workdir="$target_dir"
   local ssh_cfg="$AI_VAULT_LIMA/$vm_name/ssh.config"
   if (( copy_mode )); then
+    AI_VAULT_RSYNC="${AI_VAULT_RSYNC:-}" "$AI_VAULT_HOME/bin/ai-sandbox" check-rsync || return 1
     workdir="/workspace"
     LIMA_HOME="$AI_VAULT_LIMA" limactl shell "$vm_name" bash -lc \
       'sudo mkdir -p /workspace && sudo chown "$(id -u):$(id -g)" /workspace' >/dev/null || return 1
     echo "Copying $target_dir -> $vm_name:/workspace (zero host mounts)..."
-    rsync -az --delete --exclude='.git/hooks/' \
+    _ai_vault_rsync -az --delete --exclude='.git/hooks/' \
       -e "ssh -F \"$ssh_cfg\"" \
       "$target_dir/" "lima-${vm_name}:/workspace/" || return 1
   fi
@@ -364,6 +375,7 @@ oc() {
 
 # Pull changes safely from copy-mode /workspace (excludes .git/ and rejects escaping symlinks)
 vault-pull() {
+  AI_VAULT_RSYNC="${AI_VAULT_RSYNC:-}" "$AI_VAULT_HOME/bin/ai-sandbox" check-rsync || return 1
   local apply=0 mode="$AI_VAULT_MODE" custom_name="" dest_dir=""
   while (( $# > 0 )); do
     case "$1" in
@@ -400,7 +412,7 @@ vault-pull() {
 
   if (( apply )); then
     echo "Applying changes from $vm_name:/workspace -> $target_dir (excluding .git/, safe links only)..."
-    rsync -az --safe-links --exclude='.git/' \
+    _ai_vault_rsync -az --safe-links --no-specials --no-devices --exclude='.git' --exclude='.[gG][iI][tT]' \
       -e "ssh -F \"$ssh_cfg\"" \
       "lima-${vm_name}:/workspace/" "$target_dir/" || return 1
     echo "Done. Review with 'git status' and 'git diff'."
@@ -408,7 +420,7 @@ vault-pull() {
     local pull_dir="${dest_dir:-$target_dir/.vault-pull-$(date +%Y%m%d-%H%M%S)}"
     mkdir -p "$pull_dir"
     echo "Pulling $vm_name:/workspace -> $pull_dir (excluding .git/, safe links only)..."
-    rsync -az --safe-links --exclude='.git/' \
+    _ai_vault_rsync -az --safe-links --no-specials --no-devices --exclude='.git' --exclude='.[gG][iI][tT]' \
       -e "ssh -F \"$ssh_cfg\"" \
       "lima-${vm_name}:/workspace/" "$pull_dir/" || return 1
     echo ""
@@ -550,8 +562,9 @@ EOF
     fi
   elif (( copy_mode )); then
     _ai_vault_check_safe_dir "$target_dir" "ai-tmp" || return 1
-    stage_dir="$(mktemp -d "${TMPDIR:-/tmp}/ai-tmp-copy.XXXXXX")"
-    rsync -a --exclude='.git/hooks/' "$target_dir/" "$stage_dir/" || { rm -rf "$stage_dir"; return 1; }
+    AI_VAULT_RSYNC="${AI_VAULT_RSYNC:-}" "$AI_VAULT_HOME/bin/ai-sandbox" check-rsync || return 1
+    stage_dir="$(mktemp -d "${TMPDIR:-/tmp}/ai-tmp-copy.XXXXXX")" || return 1
+    _ai_vault_rsync -a --exclude='.git/hooks/' "$target_dir/" "$stage_dir/" || { rm -rf "$stage_dir"; return 1; }
     mount_args=(-v "$stage_dir:/workspace" -w /workspace)
   fi
 
@@ -592,12 +605,12 @@ EOF
   local -a tty_args=(-i)
   [[ -t 0 && -t 1 ]] && tty_args=(-it)
 
-  local prev_profile="${ITERM_PROFILE:-Default}"
+  local run_status=0 prev_profile="${ITERM_PROFILE:-Default}"
   {
     _iterm_set_profile "AI Ephemeral"
     container run --rm "${tty_args[@]}" --cpus "$AI_TMP_CPUS" --memory "$AI_TMP_MEMORY" \
       "${mount_args[@]}" "${env_args[@]}" \
-      ai-ephemeral "${cmd[@]}" "$@"
+      ai-ephemeral "${cmd[@]}" "$@" || run_status=$?
   } always {
     _iterm_set_profile "$prev_profile"
     [[ -n "$proxy_pid" ]]  && kill "$proxy_pid" 2>/dev/null || true
@@ -615,21 +628,28 @@ EOF
 
     if [[ -n "$stage_dir" && -d "$stage_dir" ]]; then
       local diff_out
-      diff_out="$(diff -rq --exclude='.git' "$target_dir" "$stage_dir" 2>/dev/null || true)"
+      local -a return_args=(-ac --safe-links --no-specials --no-devices
+        --exclude='.git' --exclude='.[gG][iI][tT]' "$stage_dir/" "$target_dir/")
+      diff_out="$(diff -rq --exclude='.git' --exclude='.[gG][iI][tT]' "$target_dir" "$stage_dir" 2>/dev/null || true)"
       if [[ -z "$diff_out" ]]; then
         rm -rf "$stage_dir"
       elif (( apply_copy )); then
-        rsync -a --safe-links --exclude='.git/' "$stage_dir/" "$target_dir/"
-        rm -rf "$stage_dir"
-        echo "Applied non-.git changes from ephemeral copy into $target_dir."
+        if _ai_vault_rsync "${return_args[@]}"; then
+          rm -rf "$stage_dir"
+          echo "Applied non-.git changes from ephemeral copy into $target_dir."
+        else
+          (( run_status )) || run_status=1
+          print -ru2 -- "Apply failed. The edited copy is kept at: $stage_dir"
+        fi
       else
         echo ""
         echo "=== Ephemeral copy diff (host vs isolated copy) ==="
         printf '%s\n' "$diff_out"
         echo ""
         echo "Staged copy kept at: $stage_dir"
-        echo "To apply non-.git changes: rsync -a --safe-links --exclude='.git/' \"$stage_dir/\" \"$target_dir/\""
+        print -r -- "To apply non-.git changes: ${(q)AI_VAULT_RSYNC} ${(q)return_args[@]}"
       fi
     fi
   }
+  return "$run_status"
 }

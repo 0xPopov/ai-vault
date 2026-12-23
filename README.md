@@ -44,7 +44,7 @@ flowchart LR
    - Guests receive only an ephemeral 256-bit **capability token** and can only call strictly allowlisted inference endpoints (`POST /v1/messages`, `/v1/responses`, `/v1/chat/completions`, Gemini `:generateContent`/`:streamGenerateContent`). Admin/billing/file/discovery routes return `403`.
 3. **Copy-and-Pull Mode for Untrusted Repos (`--copy` + `vault-pull`)**
    - `oc --copy` / `vault --copy` boots with `--mount-none` and rsyncs `$PWD` into `/workspace`.
-   - `vault-pull` pulls changes back via `rsync --safe-links --exclude='.git/'` into a staging directory with a `diff -rq` summary before you merge.
+   - `vault-pull` pulls changes back via rsync with safe links, Git metadata exclusions and special-file filtering into a staging directory with a `diff -rq` summary before you merge.
 4. **Sub-Second Throwaway MicroVMs (`ai-tmp`)**
    - Powered by **Apple `container`** (1 container = 1 hardware microVM, `--rm` destroyed on exit).
    - Zero host file access by default, live `$PWD` with `ai-tmp .`, or isolated copy with `ai-tmp --copy`.
@@ -118,8 +118,17 @@ vault-upgrade             # Upgrade OpenCode v2 in vault-base & rebuild ai-ephem
 ai-tmp                    # Pure research microVM (ZERO Mac files), destroyed on exit
 ai-tmp .                  # Live-mount ONLY $PWD at /workspace, destroyed on exit
 ai-tmp --copy             # Copy $PWD (no .git/hooks) into temp dir, diff on exit
+ai-tmp --copy --apply     # Copy eligible changes back automatically on exit
 ai-tmp shell              # Drop into bash instead of OpenCode v2
 ```
+
+Both automatic apply and the manual command printed by `ai-tmp --copy` skip
+devices, special files (including FIFOs and sockets), and entries named `.git`
+in any ASCII case. These filters apply on return only. The initial copy skips
+`.git/hooks/` but can include secrets such as `.env`. Use a sanitized project.
+If automatic apply fails, the command returns an error and prints the path to
+the retained copy. Inspect both directories before retrying as some files may
+already have been written.
 
 ---
 
@@ -131,6 +140,17 @@ Run the automated security & isolation test suite:
 ```
 
 See [docs/architecture.md](docs/architecture.md) for the full threat model, trust zones, and proxy route allowlist.
+
+### Host rsync prerequisite
+
+Persistent copy/pull and `ai-tmp --copy` require upstream rsync >= 3.5.2. The helper prefers
+`/opt/homebrew/bin/rsync` without changing global PATH; `AI_VAULT_RSYNC` can select
+another binary subject to the same version check. Install/update using
+`brew install rsync` / `brew upgrade rsync`; if a previous path was selected,
+run `unset AI_VAULT_RSYNC`. Selection is lazy on the first transfer, not shell startup. The installer includes
+this dependency and the transfer gate rejects openrsync and older releases before
+persistent transfers or an `ai-tmp --copy` session. This floor follows the [upstream security advisories](https://rsync.samba.org/security.html)
+as of 2026-12-22; keep rsync updated. No claim is made about openrsync's CVE status.
 
 ## License
 
