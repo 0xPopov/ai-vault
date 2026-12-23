@@ -121,6 +121,27 @@ _ai_proxy_build_env_pairs() {
   printf '%s\n' "${pairs[@]}"
 }
 
+# Never silently run an existing VM with the old loopback-access default.
+_ai_vault_network_ready() {
+  local vm="$1" state="$2" config
+  config=$(LIMA_HOME="$AI_VAULT_LIMA" limactl list --json "$vm") || return 1
+  print -r -- "$config" | jq -e '
+    .config.vmType == "vz" and
+    ([.config.networks[]? | select(.lima == "user-v2")] | length == 0)
+  ' >/dev/null || { echo "hostLoopback protection requires VZ without user-v2 networking." >&2; return 1; }
+  if print -r -- "$config" | jq -e '.config.networkOpts.hostLoopback == false' >/dev/null; then
+    return 0
+  fi
+  if [[ "$state" != Stopped ]]; then
+    echo "Stop $vm explicitly before enabling hostLoopback protection, then reconnect." >&2
+    return 1
+  fi
+  LIMA_HOME="$AI_VAULT_LIMA" limactl edit "$vm" \
+    --set '.networkOpts.hostLoopback=false' --start=false || return 1
+  config=$(LIMA_HOME="$AI_VAULT_LIMA" limactl list --json "$vm") || return 1
+  print -r -- "$config" | jq -e '.config.networkOpts.hostLoopback == false' >/dev/null
+}
+
 # Ensure encrypted sparse bundle is unlocked & mounted
 _ai_vault_ensure_unlocked() {
   if [[ ! -d "$AI_VAULT_VOL" ]]; then
@@ -356,6 +377,8 @@ EOF
     vm_name="$("$AI_VAULT_HOME/bin/ai-sandbox" vm-name "$target_dir")"
   fi
 
+  "$AI_VAULT_HOME/bin/ai-sandbox" check-lima || return 1
+
   # Clone from golden vault-base if instance does not exist yet
   if ! LIMA_HOME="$AI_VAULT_LIMA" limactl list -q 2>/dev/null | grep -qx "$vm_name"; then
     if ! LIMA_HOME="$AI_VAULT_LIMA" limactl list -q 2>/dev/null | grep -qx "vault-base"; then
@@ -377,6 +400,7 @@ EOF
   # Check VM status & desired mount configuration
   local vm_status current_mount desired_mount
   vm_status=$(LIMA_HOME="$AI_VAULT_LIMA" limactl list -f '{{.Status}}' "$vm_name" 2>/dev/null)
+  _ai_vault_network_ready "$vm_name" "$vm_status" || return 1
   current_mount=$(LIMA_HOME="$AI_VAULT_LIMA" limactl list --json "$vm_name" 2>/dev/null \
     | jq -r '.config.mounts[0].location // empty' 2>/dev/null)
   if (( copy_mode )); then

@@ -137,7 +137,19 @@ cmd_check_rsync() {
   return 1
 }
 
+cmd_check_lima() {
+  local version
+  version=$(limactl --version) || return 1
+  if [[ "$version" =~ version[[:space:]]+([0-9]+)\.([0-9]+) ]] &&
+     (( BASH_REMATCH[1] > 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] >= 3) )); then
+    return 0
+  fi
+  echo "AI Vault requires Lima >= 2.3 for hostLoopback protection; got: $version" >&2
+  return 1
+}
+
 cmd_init_base() {
+  cmd_check_lima || return 1
   if [[ ! -d "$AI_VAULT_VOL" ]]; then
     echo "Error: $AI_VAULT_VOL is not mounted. Unlock your vault first:" >&2
     echo "  diskutil image attach \"$AI_VAULT_BUNDLE\"" >&2
@@ -156,6 +168,7 @@ cmd_init_base() {
   echo "Creating golden base VM 'vault-base' (Ubuntu + dev tools + Node + OpenCode v2 + Rosetta)..."
   LIMA_HOME="$AI_VAULT_LIMA" limactl start --yes --name=vault-base \
     --vm-type=vz --rosetta \
+    --set '.minimumLimaVersion="2.3.0" | .networkOpts.hostLoopback=false' \
     --cpus="$base_cpus" --memory="$base_mem" --disk="$base_disk" \
     --mount-none template:default
 
@@ -250,6 +263,7 @@ main() {
   case "$cmd" in
     rsync-path)      cmd_rsync_path ;;
     check-rsync)     cmd_check_rsync "$@" ;;
+    check-lima)      cmd_check_lima "$@" ;;
     keys)            cmd_keys "$@" ;;
     vm-name)         cmd_vm_name "$@" ;;
     git-fingerprint) cmd_git_fingerprint "$@" ;;

@@ -254,6 +254,18 @@ this dependency and the transfer gate rejects openrsync and older releases befor
 persistent transfers or an `ai-tmp --copy` session. This floor follows the [upstream security advisories](https://rsync.samba.org/security.html)
 as of 2026-12-22; keep rsync updated. No claim is made about openrsync's CVE status.
 
+### Host loopback restriction (Lima 2.3+)
+
+New golden VMs set `networkOpts.hostLoopback: false`. Persistent VM entry requires
+Lima >= 2.3 and VZ without the unsupported `user-v2` network. Existing stopped VMs
+are updated before start. A running VM with the old default is refused: stop it
+explicitly with `vault-stop`, then reconnect. No automatic forced shutdown occurs.
+This blocks the default guest route to host loopback, not host LAN addresses or
+other LAN devices. Loopback-based outbound HTTP proxies may stop working. The
+credential proxy still uses the existing SSH reverse tunnel; real guest tunnel,
+AI API reachability and LAN/loopback probes remain integration tests, not claims
+established by the mocked configuration tests.
+
 ## License
 
 [MIT](LICENSE)
