@@ -132,7 +132,16 @@ already have been written.
 
 ---
 
+### Verified shutdown
+
+`vault-stop --all` attempts every shutdown and returns a nonzero status if
+listing, stopping or verifying a VM fails. `vault-lock` leaves the volume
+mounted on failure and reports eject errors. No forced stop is used.
+
 ## Verification
+
+Run `bash tests/verify-local.sh` for local checks without real guests.
+
 
 Run the automated security & isolation test suite:
 ```bash
