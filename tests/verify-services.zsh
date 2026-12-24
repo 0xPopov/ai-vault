@@ -71,6 +71,31 @@ has '^opencode$'
 lacks ANTHROPIC
 lacks REAL
 
+# A password manager is asked once, can use the terminal, and its key stays out of the guest and out of arguments.
+cat > "$tmp/bin/manager" <<'SH'
+#!/bin/sh
+echo asked >> "$T/asked"
+read -r password
+[ "$password" = unlock ] && echo REAL-from-manager
+SH
+chmod +x "$tmp/bin/manager"
+cp "$AI_VAULT_SERVICES" "$tmp/services.saved"
+print '{"my-api":{"url":"https://api.example.com","allow":["GET /a"],"key_command":["manager","get"]}}' > "$AI_VAULT_SERVICES"
+print unlock | vault $run --service my-api true >/dev/null
+has '^AI_VAULT_MY_API_URL='
+lacks REAL
+[[ "$(<"$tmp/asked")" == asked ]]
+if grep -q REAL "$tmp/calls"; then print -u2 'The key was passed as an argument'; exit 1; fi
+print unlock | (set -x; vault $run --service my-api true; print still-on) >/dev/null 2>"$tmp/trace"
+if grep -q REAL-from-manager "$tmp/trace"; then print -u2 'set -x printed the key'; exit 1; fi
+grep -q 'print still-on' "$tmp/trace"  # Tracing comes back after vault.
+print wrong | refused "key_command for 'my-api' failed" vault $run --service my-api true
+[[ ! -e "$tmp/calls" ]]
+USER=tester ai-keys list | grep -q '^my-api .*key_command'
+if print token | USER=tester ai-keys set my-api >/dev/null 2>&1; then print -u2 'Saved a key that is never used'; exit 1; fi
+cp "$tmp/services.saved" "$AI_VAULT_SERVICES"
+rm -f "$tmp/calls"
+
 # Wrong settings stop before the VM is touched.
 for flag in --github --service; do
   refused "requires a value" vault $run $flag

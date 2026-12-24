@@ -39,6 +39,13 @@ Services use the same rules as `--github`. The definition file and the key stay 
 applies without `--service`, because a guest could change the rules for a later session. The pinned URL
 includes the account or repository, so guest input never selects it. Redirects are passed back, not followed.
 
+A service key comes from Keychain, or from the service's `key_command` (1Password, Proton Pass, KeePassXC or any
+other program). `vault` runs `ai-proxy --print-service-keys` in the foreground, before the VM is touched, so the
+password manager can ask to unlock. The command runs on the host without a shell and starts in the home folder.
+The keys are held in a shell variable and passed to the background proxy through a pipe (`--keys-stdin`), never
+through process arguments, the environment or a file. A failing command stops the start; there is no fallback to
+Keychain. The guest cannot change the command, because it is part of the protected `services.json`.
+
 - **Lima transport:** `ai-proxy` binds strictly to `127.0.0.1:<ephemeral-port>` and is exposed into the guest via a dedicated `ssh -R` reverse tunnel (`ControlMaster=no`) torn down in the zsh `always` block.
 - **Apple `container` transport:** `ai-proxy` binds to the `container` vmnet bridge (`192.168.64.1`, or `0.0.0.0` with strict `--allow-cidr 192.168.64.0/24` socket source-IP filtering when vmnet creates the bridge dynamically) + capability token auth.
 

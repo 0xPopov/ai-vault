@@ -13,7 +13,11 @@ AI_VAULT_SERVICES="${AI_VAULT_SERVICES:-$HOME/.config/ai-vault/services.json}"
 
 service_names() {
   echo github
-  if [[ -f "$AI_VAULT_SERVICES" ]]; then jq -r 'keys[]' "$AI_VAULT_SERVICES"; fi
+  if [[ -f "$AI_VAULT_SERVICES" ]]; then jq -r 'keys[] | select(. != "github")' "$AI_VAULT_SERVICES"; fi
+}
+
+has_key_command() {
+  [[ -f "$AI_VAULT_SERVICES" ]] && jq -e --arg name "$1" '.[$name].key_command' "$AI_VAULT_SERVICES" >/dev/null 2>&1
 }
 
 provider_to_env() {
@@ -45,6 +49,10 @@ cmd_keys() {
       fi
       local env_var
       env_var="$(provider_to_env "$prov")"
+      if [[ "$env_var" == AI_VAULT_SERVICE_* ]] && has_key_command "$prov"; then
+        echo "Nothing saved: $prov gets its key from key_command in $AI_VAULT_SERVICES." >&2
+        return 1
+      fi
       echo "Saving $env_var to macOS Keychain (service: ai-sandbox:$env_var)..."
       # The prompt of `security -w` silently cuts keys at 128 characters, so read the key here.
       # It goes to `security -i` through stdin, never as a process argument.
@@ -81,7 +89,9 @@ cmd_keys() {
       for prov in anthropic openai gemini openrouter $(service_names); do
         local env_var status_str
         env_var="$(provider_to_env "$prov")"
-        if security find-generic-password -a "$USER" -s "ai-sandbox:$env_var" >/dev/null 2>&1; then
+        if [[ "$env_var" == AI_VAULT_SERVICE_* ]] && has_key_command "$prov"; then
+          status_str="key_command (not checked)"
+        elif security find-generic-password -a "$USER" -s "ai-sandbox:$env_var" >/dev/null 2>&1; then
           status_str="configured (Keychain)"
         else
           status_str="not set"

@@ -144,6 +144,35 @@ rejected("--service", "missing", message="'missing' is not in")
 rejected("--service", "github", message="--github owner/repo")
 rejected("--service", "broken", message="needs url and allow")
 
+# key_command: the key comes from a program on the host, never from Keychain or the environment as well.
+def command(code):
+    return [sys.executable, "-c", code]
+
+
+def with_command(value, name="my-api"):
+    services_file.write_text(json.dumps({name: {**(good if name != "github" else {}), "key_command": value}}))
+
+
+with_command(command("import os; print('REAL-manager' if os.getcwd() == os.path.expanduser('~') else '')"))
+with Session("--service", "my-api") as s:
+    assert s.request("GET", "/my-api/things/1")[0] == 200
+    assert received[-1][2]["authorization"] == "Bearer REAL-manager"
+with_command(["printf", "%s", "$HOME;id"])  # Not run by a shell.
+process = start("--print-service-keys", "--service", "my-api")
+assert process.communicate(timeout=5) == ('{"my-api": "$HOME;id"}\n', ""), "arguments were changed"
+for code, message in (("print('REAL'); exit(3)", "exit 3"), ("print()", "only the key"),
+                      ("print('REAL\\nREAL')", "only the key"), ("print('REAL\u00e9')", "only the key")):
+    with_command(command(code))
+    rejected("--service", "my-api", message=message)
+with_command(["/no/such/program"])
+rejected("--service", "my-api", message="No such file")
+with_command(command("print('REAL-manager')"), "github")
+with Session("--github", "octo/demo") as s:
+    assert s.request("GET", "/github/issues")[0] == 200 and s.request("GET", "/github/contents/a")[0] == 403
+    assert received[-1][2]["authorization"] == "Bearer REAL-manager"
+services_file.write_text(json.dumps({"github": {"url": "https://example.com", "allow": ["GET /a"]}}))
+rejected("--github", "octo/demo", message="only key_command")
+
 for change in ({"url": "http://api.example.com"}, {"url": "https://user:REAL@api.example.com"},
                {"url": "https://api.example.com/?a=1"}, {"url": "https://api.example.com/a/../b"},
                {"url": "https://"}, {"url": "https://api.example.com:x"}, {"url": 1}, {"allow": []},
@@ -151,7 +180,8 @@ for change in ({"url": "http://api.example.com"}, {"url": "https://user:REAL@api
                {"allow": ["GET a"]}, {"allow": ["GET /"]}, {"allow": ["GET /a/**"]}, {"allow": ["GET /a*"]},
                {"allow": ["GET /a/../b"]}, {"allow": ["GET /a?b=1"]}, {"allow": ["GET /.*"]}, {"allow": [1]},
                {"header": "Bad Header"}, {"prefix": "a\nb"}, {"alow": []},
-               {"basic_user": "bot", "header": "X-Key"}):
+               {"basic_user": "bot", "header": "X-Key"}, {"key_command": []}, {"key_command": "op read x"},
+               {"key_command": ["op", 1]}, {"key_command": ["op", "a\nb"]}):
     services_file.write_text(json.dumps({"my-api": {**good, **change}}))
     rejected("--service", "my-api", message="service 'my-api'")
 services_file.write_text(json.dumps({"openai": good, "Bad": good}))
@@ -165,7 +195,7 @@ rejected("--service", "my-api", message="No such file")
 # The shipped examples must stay valid.
 services_file.write_text((ROOT / "config/services.example.json").read_text())
 for name in json.loads(services_file.read_text()):
-    process = start("--check", "--service", name, keys={"AI_VAULT_SERVICE_" + name.upper().replace("-", "_"): "x"})
-    assert process.communicate(timeout=5) == ("", "") and process.returncode == 0, name
+    process = start("--print-service-keys", "--service", name, keys={"AI_VAULT_SERVICE_" + name.upper().replace("-", "_"): "x"})
+    assert process.communicate(timeout=5) == (json.dumps({name: "x"}) + "\n", "") and process.returncode == 0, name
 tmp.cleanup()
 print("PASS: services are opt-in, pinned to their URL and limited to the listed requests")
