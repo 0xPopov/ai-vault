@@ -14,6 +14,7 @@ app="$tmp/apps/ai-vault.app"
 unset AI_VAULT_VOL AI_VAULT_LIMA
 "$checkout/bin/ai-sandbox" app "$tmp/apps" >/dev/null
 plutil -lint -s "$app/Contents/Info.plist"
+[[ "$(plutil -extract LSArchitecturePriority.0 raw "$app/Contents/Info.plist")" == arm64 ]] || fail architecture
 [[ "$(head -c4 "$app/Contents/Resources/icon.icns")" == icns ]] || fail icon
 codesign --verify --strict "$app" || fail signature
 run() { (cd "$tmp" && env -i HOME="$tmp" MARK="$tmp/mark" PATH=/usr/bin:/bin "$app/Contents/MacOS/ai-vault"); }
