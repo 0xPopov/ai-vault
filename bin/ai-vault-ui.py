@@ -6,7 +6,7 @@ The page is served on 127.0.0.1 only. Guests cannot reach the Mac's loopback add
 request needs the random key of this run, and requests for another host name are refused, so other web
 pages cannot read the log or press a button. What the buttons can do is limited in ai_vault_actions.py.
 
-It stops by itself when no page has asked for data for 15 minutes.
+It stops by itself when the vault is locked and no page has asked for data for 15 minutes.
 Zero external dependencies (Python 3 standard library only).
 """
 
@@ -39,6 +39,7 @@ FILES = {
     "/icon.svg": ("icon.svg", "image/svg+xml"),
 }
 IDLE_SECONDS = 15 * 60
+IDLE_CHECK_SECONDS = 5
 MAX_REPLY_BYTES = 4 * 1024 * 1024
 VM_CACHE_SECONDS = 15
 MAX_REQUEST_BYTES = 1000
@@ -252,8 +253,11 @@ class Server(http.server.ThreadingHTTPServer):
         }
 
     def stop_when_idle(self):
+        # A page in the background does not ask for data, so an open vault also counts as in use.
         while self.actions.busy or time.monotonic() - self.last_used < IDLE_SECONDS:
-            time.sleep(5)
+            if not self.demo and os.path.isdir(self.volume):
+                self.last_used = time.monotonic()
+            time.sleep(IDLE_CHECK_SECONDS)
         self.shutdown()
 
 
@@ -538,7 +542,7 @@ def main():
     if not open_browser(url):
         print("Open this address in your browser:")
     print(url)
-    print("It stops by itself 15 minutes after you close the page.")
+    print("It stops by itself 15 minutes after you lock the vault and close the page.")
     return 0
 
 
