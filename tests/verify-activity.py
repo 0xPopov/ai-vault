@@ -397,6 +397,38 @@ def check_sources():
         assert len(sessions) == 14 and sessions[0]["state"] == "running", len(sessions)
 
 
+def check_idle(folder):
+    """The dashboard stays on while the vault is open, and stops some time after it was locked."""
+    spec = importlib.util.spec_from_file_location("vault_ui", ROOT / "bin/ai-vault-ui.py")
+    ui = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ui)
+    ui.IDLE_SECONDS, ui.IDLE_CHECK_SECONDS = 0.5, 0.05
+    volume = folder / "idle"
+    volume.mkdir()
+
+    def start(demo=False):
+        server = ui.Server(str(volume), str(volume / "lima"), demo=demo)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        threading.Thread(target=server.stop_when_idle, daemon=True).start()
+        return server, thread
+
+    server, thread = start()
+    sample, sample_thread = start(demo=True)
+    thread.join(1.5)
+    assert thread.is_alive(), "stopped while the vault was open"
+    sample_thread.join(5)
+    assert not sample_thread.is_alive(), "sample data has no vault to wait for"
+    volume.rmdir()
+    thread.join(0.2)
+    assert thread.is_alive(), "stopped at once after the vault was locked"
+    thread.join(5)
+    assert not thread.is_alive(), "still running long after the vault was locked"
+    for one in (server, sample):
+        one.server_close()
+        one.actions.close()
+
+
 mock = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
 threading.Thread(target=mock.serve_forever, daemon=True).start()
 with tempfile.TemporaryDirectory() as temporary:
@@ -409,6 +441,7 @@ with tempfile.TemporaryDirectory() as temporary:
     check_log_failure(mock)
     check_files(vault)
     check_page(vault, recorded)
+    check_idle(Path(temporary).resolve())
     check_sources()
 mock.shutdown()
 print("PASS: agent actions are recorded without secrets or contents; the dashboard is private")
