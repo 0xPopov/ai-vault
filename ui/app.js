@@ -29,7 +29,7 @@ function el(tag, options = {}, ...children) {
     else if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
     else node.setAttribute(key, value === true ? "" : value);
   }
-  node.append(...children.flat().filter((c) => c !== null && c !== undefined && c !== false));
+  node.append(...children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false));
   return node;
 }
 
@@ -92,9 +92,14 @@ let state = null;
 let seen = "";
 let open = null; // { id, events, offset, filter, search, window, oldest, shown, expanded }
 let timer = 0;
+let control = false; // the page with the buttons
 
-async function ask(path) {
-  const answer = await fetch(path, { headers: { "X-Vault-Key": sessionStorage.getItem("key") || "" } });
+async function ask(path, body) {
+  const answer = await fetch(path, {
+    method: body ? "POST" : "GET", body: body && JSON.stringify(body),
+    headers: { "X-Vault-Key": sessionStorage.getItem("key") || "", ...(body ? { "Content-Type": "application/json" } : {}) },
+  });
+  if (body && [403, 409].includes(answer.status)) throw Object.assign(new Error((await answer.json()).message || "This did not work."), { status: 409 });
   if (!answer.ok) throw Object.assign(new Error(path), { status: answer.status });
   return answer.json();
 }
@@ -113,19 +118,19 @@ async function refresh() {
     if (open && next.locked) open.events = [];
     state = next;
     stopped("");
-    const print = JSON.stringify([next.locked, next.sessions, next.machines]);
+    const print = JSON.stringify([next.locked, next.sessions, next.machines, next.setup, next.job]);
     if (print !== seen || changed) {
       seen = print;
       render();
     }
   } catch (error) {
     if (error.status === 401) {
-      stopped("This page has no valid key. Run vault-ui in Terminal to open it again.");
+      stopped("This page has expired. Open the ai-vault app again, or run vault-ui.");
       return;
     }
-    stopped("The dashboard is not running. Run vault-ui in Terminal to start it again.");
+    stopped("ai-vault is not running. Open the ai-vault app again, or run vault-ui.");
   }
-  if (!document.hidden) timer = setTimeout(refresh, 2500);
+  if (!document.hidden) timer = setTimeout(refresh, busy() ? 700 : 2500);
 }
 document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
 
@@ -196,6 +201,7 @@ function route() {
   hideTip();
   const id = (location.hash.match(/^#\/s\/([0-9a-f-]+)$/) || [])[1];
   open = id ? { id, events: [], calls: new Map(), offset: 0, filter: "all", search: "", window: null, oldest: false, shown: PAGE, expanded: new Set() } : null;
+  control = location.hash === "#/control";
   document.body.classList.toggle("open", Boolean(id));
   $("main").replaceChildren();
   $("main").scrollTop = 0;
@@ -209,13 +215,15 @@ addEventListener("resize", () => { if (state) render(); });
 function render() {
   if (!state) return;
   $("demo").hidden = !state.demo;
-  $("vault").replaceChildren(el("span", { class: `dot ${state.locked ? "" : "running"}` }), state.locked ? "Vault locked" : "Vault unlocked");
-  filters.hidden = state.locked;
-  if (state.locked) {
-    $("sessions").replaceChildren();
-    $("main").replaceChildren(el("h1", {}, "The vault is locked"), el("p", { class: "empty" },
-      "The activity log is encrypted together with your virtual machines. Start ", el("code", {}, "vault"), " or ",
-      el("code", {}, "oc"), " in a project to unlock it. This page then updates by itself."));
+  $("vault").replaceChildren(el("span", { class: `dot ${state.locked ? "" : "running"}` }), !state.setup.vault ? "No vault yet" : state.locked ? "Vault locked" : "Vault unlocked");
+  const buttons = control || state.locked; // without the log there is nothing else to show
+  filters.hidden = buttons;
+  document.body.classList.toggle("control", buttons);
+  $("to-control").toggleAttribute("aria-current", buttons);
+  $("to-activity").toggleAttribute("aria-current", !buttons);
+  $("to-activity").hidden = state.locked;
+  if (buttons) {
+    drawControl();
     return;
   }
   fill(filters.project, "All projects", state.sessions.map(project));
@@ -223,6 +231,114 @@ function render() {
   drawSessions();
   if (open) drawSession();
   else drawOverview();
+}
+
+// ---------------------------------------------------------------- buttons
+
+const KEYS = [["anthropic", "Anthropic"], ["openai", "OpenAI"], ["gemini", "Gemini"], ["openrouter", "OpenRouter"], ["github", "GitHub"]];
+const BASE = "vault-base", MAC = "vault-base-macos"; // the machine that a command needs
+const AGENTS = [["In a project's own machine", [
+  ["opencode", "Start an agent", "oc", "OpenCode works in a project folder you choose. Its changes reach the folder at once.", BASE],
+  ["opencode-copy", "Start on a copy", "oc --copy", "For projects you do not trust. The agent gets a copy, and your folder stays untouched.", BASE],
+  ["pull", "Get changes from a copy", "vault-pull", "Brings the agent's changes to a separate folder, so you can look at them first.", BASE],
+  ["pull-apply", "Apply pulled changes", "vault-pull --apply", "Puts the changes you looked at into your project.", "vault"],
+  ["shell", "Open a Linux shell", "vault", "A normal command line in the project's machine.", BASE],
+]], ["In a throwaway machine", [
+  ["tmp", "Agent without files", "ai-tmp", "Sees nothing on your Mac. The machine is deleted when you quit."],
+  ["tmp-live", "Agent in a folder", "ai-tmp .", "Can change one folder you choose, and nothing else."],
+  ["tmp-copy", "Agent on a copy", "ai-tmp --copy", "Works on a copy of a folder and shows the changes at the end."],
+  ["tmp-apply", "Agent on a copy, then apply", "ai-tmp --copy --apply", "The same, and safe changes go back to your folder at the end."],
+  ["tmp-shell", "Open a throwaway shell", "ai-tmp shell", "A normal command line that sees nothing on your Mac."],
+]]];
+const MORE = [
+  ["second", "Second agent, same project", "oc --name", "Starts another machine for a project, with a name you choose.", BASE],
+  ["shared", "Agent in the shared machine", "oc --shared", "Uses one machine for several projects.", BASE],
+  ["github", "Agent with a GitHub repository", "oc --github", "Can read issues, pull requests and actions of one repository. Needs a GitHub key.", BASE],
+  ["once", "Shell, then lock", "vault-once", "Locks the vault when you leave the shell.", BASE],
+  ["refresh-copy", "Replace the copy", "vault --refresh-copy", "Copies your folder again. The agent's old copy is kept in the machine.", BASE],
+  ["rebind", "Switch from copy to folder", "vault --rebind", "Lets the machine change your real folder from now on.", BASE],
+  ["excludes", "Files that are never copied", "vault-copy-excludes", "Lists the secrets and settings that stay on your Mac."],
+  ["macos-base", "Set up a macOS machine", "vault-init-base --os macos", "Experimental. A large download, with some steps by hand.", "vault"],
+  ["macos", "Open a macOS machine", "vault --os macos", "Experimental. Works on a copy of a project.", MAC],
+  ["macos-pull", "Get changes from macOS", "vault-pull --os macos", "Experimental. Brings changes to a separate folder.", MAC],
+];
+const busy = () => Boolean(state && state.job && ["asking", "running"].includes(state.job.state));
+let refused = "";
+let dismissed = 0;
+
+async function act(action, target = "") {
+  refused = "";
+  try {
+    await ask("/api/action", { action, target });
+  } catch (error) {
+    refused = error.status === 409 ? error.message : "ai-vault is not running. Open the ai-vault app again.";
+  }
+  seen = "";
+  await refresh();
+}
+
+function button(label, action, target = "", { main, danger, off, about } = {}) {
+  return el("button", { type: "button", class: `button ${main ? "primary" : ""} ${danger ? "danger" : ""}`, "data-focus": `${action} ${target}`, "aria-label": about && `${label}: ${about}`,
+    disabled: busy() || off || state.demo, onclick: () => act(action, target) }, label);
+}
+
+function step(position, done, title, text, ...buttons) {
+  return el("li", { class: `step ${done ? "done" : ""}` }, el("span", { class: "mark" }, done ? icon("ok") : String(position)),
+    el("div", { class: "words" }, el("h3", {}, title), el("p", { class: "quiet" }, text)), el("div", { class: "buttons" }, buttons));
+}
+
+function jobCard() {
+  if (refused) return el("div", { class: "note", role: "alert" }, icon("warning", "warning"), el("div", {}, refused));
+  const job = state.job;
+  if (!job || job.id === dismissed) return "";
+  const text = { asking: "Answer the macOS window that just opened. It may be behind this one.", running: "Working. You can leave this page open." }[job.state] || job.message;
+  const mark = busy() ? el("span", { class: "dot running" }) : job.state === "done" ? icon("ok") : icon("warning", "warning");
+  return el("div", { class: "card job", role: "status" },
+    el("div", { class: "line" }, mark, el("b", {}, text), job.state === "asking" ? button2("Cancel", () => act("cancel"))
+      : busy() ? null : button2("Close", () => { dismissed = job.id; render(); })),
+    job.lines.length && job.state !== "done" ? el("pre", { class: "mono", tabindex: "0", "aria-label": "Output" }, job.lines.slice(-40).join("\n")) : null);
+}
+const button2 = (label, onclick) => el("button", { type: "button", class: "button", "data-focus": label, onclick }, label);
+
+let moreOpen = false;
+
+function choices(entries) {
+  const has = (needs) => !needs || (needs === "vault" ? !state.locked : (state.machines || []).some((vm) => vm.name === needs));
+  const missing = { vault: "Unlock the vault first", [BASE]: "Set up the first machine first", [MAC]: "Set up a macOS machine first" };
+  return el("div", { class: "choices" }, entries.map(([name, label, command, text, needs]) => el("div", { class: "card choice" },
+    el("h3", {}, label), el("p", { class: "quiet" }, text), has(needs) ? null : el("p", { class: "quiet needs" }, missing[state.setup.vault && state.locked ? "vault" : needs]),
+    el("div", { class: "line" }, el("code", { class: "mono quiet" }, command),
+      button("Start", "terminal", name, { main: name === "opencode" && has(needs) && Object.values(state.setup.keys).some(Boolean), off: !has(needs), about: label })))));
+}
+
+function drawControl() {
+  const { vault, keys } = state.setup, unlocked = !state.locked, list = state.machines || [];
+  const base = list.some((vm) => vm.name === "vault-base"), anyKey = KEYS.some(([name]) => keys[name]);
+  const ready = vault && unlocked && base && anyKey, next = !vault ? 1 : !unlocked ? 2 : !base ? 3 : !anyKey ? 4 : 0;
+  const main = $("main"), focused = document.activeElement && document.activeElement.getAttribute("data-focus"), had = main.contains(document.activeElement);
+  main.replaceChildren(
+    el("h1", {}, ready ? "Controls" : vault && !unlocked ? "Your vault is locked" : "Set up ai-vault"),
+    state.demo ? el("p", { class: "quiet" }, "This is sample data, so the buttons are off.") : "",
+    jobCard(),
+    el("section", {}, el("h2", {}, "Vault"), el("ol", { class: "card steps" },
+      step(1, vault, "Create your vault", vault ? "Your encrypted vault exists on this Mac." : "An encrypted disk on this Mac that holds your virtual machines. You choose its passphrase in a macOS window.",
+        vault ? null : button("Create your vault", "create", "", { main: true })),
+      step(2, unlocked, "Unlock it", unlocked ? "The vault is open. Lock it when you are done: this stops all machines." : "macOS asks for your passphrase. Your machines and the activity log are then available.",
+        unlocked ? button("Lock it", "lock") : button("Unlock it", "unlock", "", { main: next === 2, off: !vault })),
+      step(3, base, "Set up the first virtual machine", base ? "The base machine is ready. Each project gets its own copy of it." : vault && !unlocked ? "Unlock the vault to see your machines." : "Downloads Ubuntu and developer tools. This can take several minutes.",
+        base ? [button("Update", "upgrade"), button("Set up again", "setup-vm")] : button("Set it up", "setup-vm", "", { main: next === 3, off: !unlocked })),
+      step(4, anyKey, "Add an API key", "Keys stay in your macOS Keychain. Virtual machines only get a temporary pass.")),
+      el("ul", { class: "card list keys" }, KEYS.map(([name, label]) => el("li", {}, el("span", { class: "name" }, label),
+        el("span", { class: "quiet" }, keys[name] ? "Saved" : "No key"),
+        el("span", { class: "buttons" }, keys[name] ? [button("Replace", "key-set", name), button("Remove", "key-remove", name, { danger: true })]
+          : button("Add key", "key-set", name, { main: next === 4 && name === "anthropic" })))))),
+    unlocked && list.length ? machines(true) : "",
+    el("section", {}, el("h2", {}, "Agents"), el("p", { class: "quiet" }, "You talk to agents in Terminal, so these buttons open a Terminal window. You do not have to type a command."),
+      AGENTS.map(([title, entries]) => [el("h3", { class: "group" }, title), choices(entries)]),
+      el("details", { class: "more", open: moreOpen, ontoggle: (e) => { moreOpen = e.target.open; } }, el("summary", { "data-focus": "more" }, "More commands"), choices(MORE))));
+  if (had && focused) [...main.querySelectorAll("[data-focus]")].find((node) => node.getAttribute("data-focus") === focused)?.focus();
+  const output = main.querySelector(".job pre");
+  if (output) output.scrollTop = output.scrollHeight;
 }
 
 function problems(s) {
@@ -259,8 +375,7 @@ const tile = (label, value, sub, mark) => el("div", { class: "card tile" },
 function drawOverview() {
   const main = $("main"), sessions = chosenSessions(), agents = sessions.filter((s) => s.where !== "pull");
   if (!state.sessions.length) {
-    main.replaceChildren(el("h1", {}, "No activity yet"), el("p", { class: "empty" }, "Start an agent with ", el("code", {}, "oc"), ", ",
-      el("code", {}, "vault"), " or ", el("code", {}, "ai-tmp"), " in a project folder. It appears here while it works."), machines());
+    main.replaceChildren(el("h1", {}, "No activity yet"), el("p", { class: "empty" }, "Start an agent on the ", el("a", { href: "#/control" }, "Controls"), " page. It appears here while it works."), machines());
     return;
   }
   const sum = (pick) => sessions.reduce((total, s) => total + pick(s), 0);
@@ -354,13 +469,17 @@ function columns(buckets) {
     buckets.filter((b) => b.total).reverse().map((b) => el("tr", {}, el("td", {}, bucketName(b)), TYPES.map(([type]) => el("td", { class: "n" }, number(b[type]))))))))];
 }
 
-function machines() {
+function machines(withButtons) {
   const list = state.machines, size = (bytes) => bytes ? `${Math.round(bytes / 2 ** 30)} GB` : "";
-  return el("section", {}, el("h2", {}, "Virtual machines"), el("div", { class: "card scroll" }, !list ? el("p", { class: "quiet" }, "The list is not available: Lima is not installed or did not answer.")
+  const running = (vm) => vm.status === "Running", base = (vm) => ["vault-base", "vault-base-macos"].includes(vm.name);
+  return el("section", {}, el("div", { class: "head" }, el("h2", {}, "Virtual machines"),
+    withButtons && list && list.some(running) ? button("Stop all", "stop-all") : null),
+  el("div", { class: "card scroll" }, !list ? el("p", { class: "quiet" }, "The list is not available: Lima is not installed or did not answer.")
     : !list.length ? el("p", { class: "quiet" }, "No virtual machines yet.")
-      : el("table", {}, el("tr", {}, ["Name", "State", "CPUs", "Memory", "Disk limit", "Folder it can change on your Mac"].map((h) => el("th", {}, h))),
-        list.map((vm) => el("tr", {}, el("td", { class: "mono" }, vm.name || ""), el("td", {}, el("span", { class: "pill" }, el("span", { class: `dot ${vm.status === "Running" ? "running" : ""}` }), vm.status || "Unknown")),
-          el("td", {}, String(vm.cpus || "")), el("td", {}, size(vm.memory)), el("td", {}, size(vm.disk)), el("td", { class: vm.mount ? "mono" : "quiet" }, vm.mount || "None"))))));
+      : el("table", {}, el("tr", {}, ["Name", "State", "CPUs", "Memory", "Disk limit", "Folder it can change on your Mac", ...(withButtons ? [""] : [])].map((h) => el("th", {}, h))),
+        list.map((vm) => el("tr", {}, el("td", { class: "mono" }, vm.name || ""), el("td", {}, el("span", { class: "pill" }, el("span", { class: `dot ${running(vm) ? "running" : ""}` }), vm.status || "Unknown")),
+          el("td", {}, String(vm.cpus || "")), el("td", {}, size(vm.memory)), el("td", {}, size(vm.disk)), el("td", { class: vm.mount ? "mono" : "quiet" }, vm.mount || "None"),
+          withButtons ? el("td", {}, el("div", { class: "buttons" }, running(vm) ? button("Stop", "stop", vm.name) : null, base(vm) ? null : button("Delete", "delete", vm.name, { danger: true }))) : null)))));
 }
 
 // ---------------------------------------------------------------- one session
