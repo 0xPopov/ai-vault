@@ -278,6 +278,11 @@ cmd_upgrade() {
   fi
 }
 
+cmd_ui() {
+  export AI_VAULT_VOL AI_VAULT_LIMA
+  python3 -I "$SCRIPT_DIR/ai-vault-ui.py" "$@"
+}
+
 cmd_ls() {
   if [[ ! -d "$AI_VAULT_VOL" ]]; then
     echo "AI Vault is currently locked ($AI_VAULT_VOL not mounted)."
@@ -332,6 +337,7 @@ main() {
     init-base)       cmd_init_base "$@" ;;
     upgrade)         cmd_upgrade "$@" ;;
     ls)              cmd_ls "$@" ;;
+    ui)              cmd_ui "$@" ;;
     container-net)   cmd_container_net "$@" ;;
     *)
       cat <<EOF
@@ -344,6 +350,7 @@ Subcommands:
   init-base                       Create golden 'vault-base' VM with Rosetta & OpenCode v2
   upgrade                         Upgrade OpenCode v2 in vault-base and rebuild ai-ephemeral
   ls                              List all VMs inside the encrypted AI Vault
+  ui [--demo]                     Open the activity dashboard in your browser
   container-net                   Print Apple container default gateway & subnet
 EOF
       ;;
