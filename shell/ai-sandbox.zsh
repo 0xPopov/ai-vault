@@ -106,12 +106,34 @@ _ai_vault_git_state() {
   "$AI_VAULT_HOME/bin/ai-sandbox" git-fingerprint "$1" || print -r -- "check-failed  \"$2: the Git check did not finish\""
 }
 
-# $1 folder, $2 state before, $3 state after
+# Activity log for vault-ui. It lives in the encrypted vault and never stops a session.
+# Sets REPLY to the log of the new session, or to nothing if it is not recorded.
+_ai_vault_activity_start() {
+  REPLY=""
+  [[ "${AI_VAULT_ACTIVITY:-on}" != off ]] || return 0
+  if [[ ! -d "$AI_VAULT_VOL" ]]; then
+    echo "Activity is not recorded for vault-ui: the vault is locked." >&2
+    return 0
+  fi
+  REPLY=$(python3 -I "$AI_VAULT_HOME/bin/ai_vault_activity.py" start --pid $$ "$@") ||
+    { REPLY=""; echo "Activity is not recorded for vault-ui." >&2; }
+  return 0
+}
+
+# $1 log, $2 action, then its options
+_ai_vault_activity() {
+  local log="$1" action="$2"
+  shift 2
+  [[ -z "$log" ]] || python3 -I "$AI_VAULT_HOME/bin/ai_vault_activity.py" "$action" "$log" "$@" || true
+}
+
+# $1 folder, $2 state before, $3 state after, $4 activity log
 _ai_vault_git_warn() {
   [[ "$2" != "$3" ]] || return 0
   local -a before=("${(@f)2}") after=("${(@f)3}") changed
   changed=("${(@)after:|before}" "${(@)before:|after}")
   changed=("${(@u)changed#*  }")
+  print -rl -- $changed | _ai_vault_activity "${4:-}" git
   echo "" >&2
   print -ru2 -- "WARNING: .git/config or .git/hooks changed inside ${(V)1} during this live-mount session!"
   echo "These files can run programs on your Mac. Inspect them before you, your editor or your prompt runs git there:" >&2
@@ -583,6 +605,11 @@ EOF
     _ai_vault_copy_workspace "$vm_name" "$target_dir" "$refresh_copy" "$workspace" || return 1
   fi
 
+  local REPLY activity=""
+  _ai_vault_activity_start --where vault --vm "$vm_name" --os "$os" --mode "$access" --dir "$target_dir" \
+    --proxy "$use_proxy" -- "$@"
+  activity="$REPLY"
+
   # Snapshot Git control files before a live-mount session, also when there is no repository yet.
   local git_fp_before=""
   if (( ! copy_mode )); then git_fp_before="$(_ai_vault_git_state "$target_dir" before)"; fi
@@ -597,7 +624,7 @@ EOF
     ready_file="$(mktemp -d "${TMPDIR:-/tmp}/ai-proxy.XXXXXX")/ready" || return 1
     # `print` is a builtin, so the keys never appear in process arguments or the environment.
     print -r -- "$service_keys" | AI_PROXY_CAP_TOKEN="$cap_token" "$AI_VAULT_HOME/bin/ai-proxy" --keys-stdin \
-      --bind 127.0.0.1 --port 0 --ready-file "$ready_file" "${proxy_args[@]}" >/dev/null 2>&1 &
+      --bind 127.0.0.1 --port 0 --ready-file "$ready_file" --activity-file "$activity" "${proxy_args[@]}" >/dev/null 2>&1 &
     proxy_pid=$!
     service_keys=""
 
@@ -643,6 +670,7 @@ EOF
       echo "The proxy for --github/--service did not start." >&2
     fi
     rm -rf "${ready_file:h}"
+    _ai_vault_activity "$activity" end --status 1
     return 1
   fi
 
@@ -665,6 +693,7 @@ EOF
       LIMA_HOME="$AI_VAULT_LIMA" limactl shell --workdir "$workdir" "$vm_name" "$@"
     fi
   } always {
+    local session_status=$?
     _iterm_set_profile "$prev_profile"
     [[ -n "$tunnel_pid" ]] && kill "$tunnel_pid" 2>/dev/null || true
     [[ -n "$proxy_pid" ]]  && kill "$proxy_pid" 2>/dev/null || true
@@ -674,8 +703,9 @@ EOF
       echo ""
       echo "Copy-mode session ended ($vm_name:$workspace). Run 'vault-pull${pull_os}' to inspect & pull changes (excluding .git/)."
     else
-      _ai_vault_git_warn "$target_dir" "$git_fp_before" "$(_ai_vault_git_state "$target_dir" after)"
+      _ai_vault_git_warn "$target_dir" "$git_fp_before" "$(_ai_vault_git_state "$target_dir" after)" "$activity"
     fi
+    _ai_vault_activity "$activity" end --status "$session_status"
   }
 }
 
@@ -795,6 +825,9 @@ vault-pull() {
     return 1
   }
   python3 -I "$AI_VAULT_HOME/bin/ai-vault-stage.py" seal "$pull_dir" "$target_dir" "$AI_VAULT_LIMA/$vm_name" || return 1
+  local REPLY
+  _ai_vault_activity_start --where pull --vm "$vm_name" --os "$os" --mode copy --dir "$target_dir" -- vault-pull
+  _ai_vault_activity "$REPLY" end --itemized < "$pull_dir/preview.txt"
   echo "=== Changes in this staged copy ==="
   cat "$pull_dir/preview.txt"
   echo "Deletion lines above are preview only. Plain --apply keeps host-only files; add --delete explicitly to remove them."
@@ -805,6 +838,11 @@ vault-pull() {
 # List all VMs inside the encrypted Vault
 vault-ls() {
   "$AI_VAULT_HOME/bin/ai-sandbox" ls
+}
+
+# Open the dashboard: which agent did what, and when
+vault-ui() {
+  "$AI_VAULT_HOME/bin/ai-sandbox" ui "$@"
 }
 
 # Stop a project VM, named VM, or --all
@@ -964,6 +1002,12 @@ EOF
     mount_args=(-v "$stage_dir:/workspace" -w /workspace)
   fi
 
+  local REPLY activity="" access=none
+  (( ! live_mount )) || access=live
+  (( ! copy_mode )) || access=copy
+  _ai_vault_activity_start --where tmp --mode "$access" --dir "$target_dir" --proxy "$use_proxy" -- "${cmd[@]}" "$@"
+  activity="$REPLY"
+
   # Start host-side credential-injecting reverse proxy (CIDR-restricted to container vmnet subnet)
   local proxy_pid="" ready_file=""
   local -a env_args=()
@@ -976,7 +1020,7 @@ EOF
     AI_PROXY_CAP_TOKEN="$cap_token" "$AI_VAULT_HOME/bin/ai-proxy" \
       --bind "$bridge_ip" --port 0 \
       --allow-cidr "$bridge_subnet" --fallback-bind-any \
-      --ready-file "$ready_file" >/dev/null 2>&1 &
+      --ready-file "$ready_file" --activity-file "$activity" >/dev/null 2>&1 &
     proxy_pid=$!
 
     if _ai_proxy_wait_ready "$ready_file" "$proxy_pid"; then
@@ -1012,13 +1056,13 @@ EOF
     [[ -n "$ready_file" ]] && rm -rf "${ready_file:h}" 2>/dev/null || true
 
     if (( live_mount )); then
-      _ai_vault_git_warn "$target_dir" "$git_fp_before" "$(_ai_vault_git_state "$target_dir" after)"
+      _ai_vault_git_warn "$target_dir" "$git_fp_before" "$(_ai_vault_git_state "$target_dir" after)" "$activity"
     fi
 
+    local delta="" extra=""
     if [[ -n "$stage_dir" && -d "$stage_dir" ]]; then
       # Names and links in the copy come from the guest. rsync escapes control characters and does not
       # follow links; `diff` does neither, so a file name could send commands to the terminal.
-      local delta extra
       local -a git_filters=(--safe-links --no-specials --no-devices --exclude='.git' --exclude='.[gG][iI][tT]')
       local -a return_args=(-ac "${git_filters[@]}" --exclude='/.vaultignore' "${copy_filters[@]}" "$stage_dir/" "$target_dir/")
       if ! delta="$(_ai_vault_content_delta --delete "${return_args[@]:1}")" ||
@@ -1053,6 +1097,7 @@ EOF
         print -r -- "To apply non-.git changes: ${(q)AI_VAULT_RSYNC} ${(q)return_args[@]}"
       fi
     fi
+    print -r -- "$delta"$'\n'"$extra" | _ai_vault_activity "$activity" end --status "$run_status" --itemized
   }
   return "$run_status"
 }
