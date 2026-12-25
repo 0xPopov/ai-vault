@@ -31,8 +31,13 @@ With `ai-proxy`:
 | `/openai` | `https://api.openai.com` | `Authorization: Bearer` | `POST /v1/responses`, `POST /v1/chat/completions` |
 | `/gemini` | `https://generativelanguage.googleapis.com` | `x-goog-api-key` | `POST /v1beta/models/*:generateContent`, `*:streamGenerateContent` |
 | `/openrouter` | `https://openrouter.ai/api` | `Authorization: Bearer` | `POST /v1/chat/completions`, `POST /v1/responses` |
+| `/ollama` | `https://ollama.com` (Ollama Cloud) | `Authorization: Bearer` | `POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1/messages` |
 | `/github` (only with `--github owner/repo`) | `https://api.github.com/repos/<owner>/<repo>` | `Authorization: Bearer` | `GET` for `/issues`, `/pulls`, `/actions/runs` and selected subpaths (`GITHUB_ALLOW` in `bin/ai-proxy`) |
 | `/<name>` (only with `--service <name>`) | `url` from the host's `services.json` | Set per service | `allow` rules from `services.json` |
+
+OpenCode ignores most `*_BASE_URL` variables, so it also gets the proxy addresses through `OPENCODE_CONFIG_CONTENT`. Its
+background server keeps the address and token of the session that started it. `oc` therefore starts it with `--standalone`.
+In a `vault` shell, use `opencode --standalone`.
 
 Services use the same rules as `--github`. The definition file and the key stay on the host. Every
 `vault` and `ai-tmp` start is refused if the project contains that file or the file has a hard link. This also
