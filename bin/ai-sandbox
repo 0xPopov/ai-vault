@@ -272,7 +272,7 @@ cmd_upgrade() {
 
   if command -v container >/dev/null 2>&1; then
     echo "Rebuilding ai-ephemeral microVM image..."
-    container build --no-cache -t ai-ephemeral "$REPO_ROOT/docker"
+    container build --dns-option no-aaaa --no-cache -t ai-ephemeral "$REPO_ROOT/docker"
     container builder stop >/dev/null 2>&1 || true
     echo "ai-ephemeral rebuilt cleanly."
   fi
