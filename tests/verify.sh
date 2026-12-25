@@ -149,6 +149,7 @@ PY
 python3 "$REPO_ROOT/tests/verify-proxy-limits.py" && pass "ai-proxy against a hostile guest" || fail "ai-proxy against a hostile guest"
 python3 "$REPO_ROOT/tests/verify-services.py" && pass "GitHub and custom services: opt-in, default-deny" || fail "GitHub and custom services"
 zsh "$REPO_ROOT/tests/verify-services.zsh" && pass "vault --github/--service session wiring" || fail "vault --github/--service session wiring"
+zsh "$REPO_ROOT/tests/verify-app.zsh" && pass "ai-vault app" || fail "ai-vault app"
 python3 "$REPO_ROOT/tests/verify-activity.py" && pass "activity log and dashboard" || fail "activity log and dashboard"
 zsh "$REPO_ROOT/tests/verify-activity.zsh" && pass "activity log of vault and ai-tmp sessions" || fail "activity log of vault and ai-tmp sessions"
 

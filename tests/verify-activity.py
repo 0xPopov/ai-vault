@@ -292,6 +292,8 @@ def check_page(volume, recorded):
         assert status == 200 and key.encode() not in body
         assert "default-src 'none'" in answer.getheader("Content-Security-Policy")
         assert answer.getheader("Access-Control-Allow-Origin") is None
+        status, body, answer = get("/icon.svg")
+        assert status == 200 and body.startswith(b"<svg") and answer.getheader("Content-Type") == "image/svg+xml"
         assert get("/api/state")[0] == 401 and get("/api/state", X_Vault_Key="x")[0] == 401
         assert get("/api/state", X_Vault_Key=key, Host=f"evil.example:{port}")[0] == 403  # DNS rebinding
         assert get("/", Host="evil.example")[0] == 403
@@ -312,7 +314,7 @@ def check_page(volume, recorded):
         summary = next(s for s in state["sessions"] if s["id"] == session)
         assert summary["state"] == "ended" and summary["status"] == 3 and not state["locked"]
         assert summary["counts"]["blocked"] == activity.MAX_EVENTS["blocked"] + 32, summary["counts"]
-        assert summary["agents"] == ["Claude Code", "Codex", "OpenCode"] and state["machines"] is None
+        assert summary["agents"] == ["Claude Code", "Codex", "OpenCode"] and not state["machines"]  # None without Lima
         assert sum(sum(h.values()) for h in summary["hours"].values()) == sum(
             summary["counts"].get(k, 0) for k in ("command", "edit", "read", "web"))
         loaded, offset, more = [], 0, True
