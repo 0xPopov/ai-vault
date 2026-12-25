@@ -102,3 +102,5 @@ echo "  4. Store cloud API keys in macOS Keychain for the host-side credential p
 echo "       ai-keys set anthropic   # or openai | gemini | openrouter"
 echo "  5. Enter a project and launch:"
 echo "       cd ~/repos/my-project && oc"
+echo "  6. See what your agents did (vault-ui --demo shows sample data):"
+echo "       vault-ui"

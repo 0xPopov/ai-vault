@@ -106,6 +106,7 @@ Run these from inside any project folder:
 | `vault --name worker-2` | Start a second independent VM for the same project |
 | `oc --shared` | Use one shared `vault` VM instead of one VM per project |
 | `vault-ls` | List all VMs, their status, CPU/RAM, and mounted folders |
+| `vault-ui` | Open the dashboard: which agent did what, and when (`vault-ui --demo` shows sample data) |
 | `vault-stop` | Stop the current project's VM (or `vault-stop --all` for every VM) |
 | `vault-rm` | Delete the current project's VM (or `vault-rm <name>`) |
 | `vault-lock` | Verify every VM is stopped, then lock and re-encrypt the vault disk |
@@ -125,6 +126,24 @@ Need a quick, disposable sandbox that vanishes as soon as you quit?
 | `ai-tmp shell` | Drop into `bash` instead of OpenCode |
 
 When returning files from `ai-tmp --copy`, devices, special files (FIFOs/sockets), and `.git` entries (any letter case) are always skipped. If `--apply` hits an error, your edited copy is kept and its path is printed so nothing is lost. Files on the exclusion list (`config/copy-excludes` and `.vaultignore`) are never applied; if the agent created some, the copy is kept too.
+
+---
+
+## See What Your Agents Did (`vault-ui`)
+
+```bash
+vault-ui          # opens the dashboard in your browser
+vault-ui --demo   # the same with sample data, works before you set anything up
+```
+
+The dashboard shows running and past sessions, a timeline for each one, and every command, file edit, web request and blocked request with its time. It updates while an agent works.
+
+- **Works with any agent that uses your keys through the proxy:** OpenCode, Claude Code, Codex and others. Nothing is installed in the VM, and an agent cannot edit the log.
+- **Private:** The log is in the encrypted vault (`/Volumes/AIVault/activity`), so `vault-lock` locks it too. The page is only reachable from your Mac and can only read.
+- **What is stored:** commands, file paths, web addresses, blocked requests, token counts, and the files that changed in a live folder. Prompts, answers, file contents and command output are not stored. Known keys and typical secrets in commands are replaced with `[hidden]`, but this is pattern matching: a password in an unusual form can stay visible.
+- **What you do not see:** With `--no-proxy` or an agent's own subscription sign-in, the AI traffic does not pass through your Mac, so you only see the session and its changed files. The list shows what the AI asked the agent to do. What a program does after it starts is not visible.
+- `ai-tmp` is recorded only while the vault is unlocked.
+- **Turn it off:** `export AI_VAULT_ACTIVITY=off`. **Delete the log:** `rm -r /Volumes/AIVault/activity`. Nothing is deleted automatically.
 
 ---
 
