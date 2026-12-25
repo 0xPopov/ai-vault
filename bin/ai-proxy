@@ -20,6 +20,7 @@ import ipaddress
 import json
 import os
 import re
+import select
 import signal
 import ssl
 import subprocess
@@ -763,6 +764,18 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
         self._handle("OPTIONS")
 
 
+def stop_with(pid: int) -> None:
+    """A closed terminal window ends the session's shell without its cleanup. Do not keep the keys then."""
+    try:
+        queue = select.kqueue()
+        queue.control([select.kevent(pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD, select.KQ_NOTE_EXIT)], 0)
+        while not queue.control(None, 1):
+            pass
+    except ProcessLookupError:
+        pass  # it is already gone
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Host-side credential-injecting reverse proxy for ai-vault."
@@ -821,6 +834,9 @@ def main() -> int:
     )
     parser.add_argument(
         "--keys-stdin", action="store_true", help="Read the service keys as JSON from stdin"
+    )
+    parser.add_argument(
+        "--stop-with-pid", type=int, default=0, help="Stop when this process ends, e.g. a closed terminal"
     )
     parser.add_argument(
         "--activity-file", default="", help="Append what the agent does to this session log"
@@ -946,6 +962,8 @@ def main() -> int:
 
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
+    if args.stop_with_pid:
+        threading.Thread(target=stop_with, args=(args.stop_with_pid,), daemon=True).start()
 
     try:
         server.serve_forever(poll_interval=0.2)
