@@ -576,6 +576,10 @@ EOF
   # Check VM status & desired mount configuration
   local vm_status current_mount desired_mount
   vm_status=$(LIMA_HOME="$AI_VAULT_LIMA" limactl list -f '{{.Status}}' "$vm_name" 2>/dev/null)
+  if [[ "$vm_status" == Broken ]]; then
+    echo "VM '$vm_name' is broken: it no longer answers. Press Repair next to it in the ai-vault app, or run: vault-repair $vm_name" >&2
+    return 1
+  fi
   local workspace config
   config=$(LIMA_HOME="$AI_VAULT_LIMA" limactl list --json "$vm_name") || return 1
   workspace=$(_ai_vault_workspace "$vm_name" "$os" "$config") || return 1
@@ -903,6 +907,7 @@ vault-stop() {
         failed=1
       elif [[ "$st" != Stopped ]]; then
         echo "VM $name has status '$st'; expected Stopped." >&2
+        [[ "$st" != Broken ]] || echo "Run: vault-repair $name" >&2
         failed=1
       fi
     done
@@ -948,6 +953,25 @@ vault-rm() {
 }
 
 # Stop ALL running Vault VMs and immediately re-lock/encrypt the volume
+# Lima calls a VM Broken when its host process is gone or no longer answers, for example after
+# the vault volume was ejected by force. A normal stop cannot reach it. Its disk is kept.
+vault-repair() {
+  local name="${1:-}" names st
+  if (( $# != 1 )) || [[ -z $name || $name == -* ]]; then
+    echo "Usage: vault-repair <vm>" >&2
+    return 1
+  fi
+  [[ -d "$AI_VAULT_VOL" ]] || { echo "AI Vault is locked." >&2; return 1; }
+  names=$(LIMA_HOME="$AI_VAULT_LIMA" limactl list -q) || return 1
+  (( ${${(f)names}[(Ie)$name]} )) || { echo "VM $name does not exist." >&2; return 1; }
+  st=$(LIMA_HOME="$AI_VAULT_LIMA" limactl list -f '{{.Status}}' "$name") || return 1
+  [[ "$st" == Broken ]] || { echo "VM $name is $st, not Broken. Nothing was changed." >&2; return 1; }
+  LIMA_HOME="$AI_VAULT_LIMA" limactl stop --force "$name" || return 1
+  st=$(LIMA_HOME="$AI_VAULT_LIMA" limactl list -f '{{.Status}}' "$name") || return 1
+  [[ "$st" == Stopped ]] || { echo "VM $name still has status '$st'." >&2; return 1; }
+  echo "VM $name is stopped. It starts again with the next session."
+}
+
 vault-lock() {
   if [[ -d "$AI_VAULT_VOL" ]]; then
     vault-stop --all || return 1
