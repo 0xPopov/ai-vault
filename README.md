@@ -119,6 +119,7 @@ Run these from inside any project folder:
 | `vault-ls` | List all VMs, their status, CPU/RAM, and mounted folders |
 | `vault-ui` | Open the dashboard: a button for each command, and which agent did what, and when (`vault-ui --demo` shows sample data) |
 | `vault-stop` | Stop the current project's VM (or `vault-stop --all` for every VM) |
+| `vault-repair <vm>` | Force-stop a VM that Lima shows as `Broken`, so that it can start again. Its disk is kept |
 | `vault-rm` | Delete the current project's VM (or `vault-rm <name>`) |
 | `vault-lock` | Verify every VM is stopped, then lock and re-encrypt the vault disk |
 | `vault-upgrade` | Update OpenCode in `vault-base` and rebuild the `ai-tmp` image |
