@@ -283,6 +283,41 @@ cmd_ui() {
   python3 -I "$SCRIPT_DIR/ai-vault-ui.py" "$@"
 }
 
+# A small app with the ai-vault icon that opens the dashboard. It only runs this checkout, so it needs no updates.
+cmd_app() {
+  local app="${1:-$HOME/Applications}/ai-vault.app" id=ai-vault.dashboard contents plist volume=""
+  contents="$app/Contents"
+  plist="$contents/Info.plist"
+  if [[ -L "$app" ]] ||
+    [[ -e "$app" && "$(plutil -extract CFBundleIdentifier raw "$plist" 2>/dev/null)" != "$id" ]]; then
+    echo "$app is a different app. It was not changed." >&2
+    return 1
+  fi
+  mkdir -p "$contents/MacOS" "$contents/Resources"
+  plutil -create xml1 "$plist"
+  plutil -insert CFBundleIdentifier -string "$id" "$plist"
+  plutil -insert CFBundleName -string ai-vault "$plist"
+  plutil -insert CFBundlePackageType -string APPL "$plist"
+  plutil -insert CFBundleShortVersionString -string 1.0 "$plist"
+  plutil -insert CFBundleExecutable -string ai-vault "$plist"
+  plutil -insert CFBundleIconFile -string icon "$plist"
+  plutil -insert LSUIElement -bool true "$plist"  # it only opens the browser
+  cp "$REPO_ROOT/ui/icon.icns" "$contents/Resources/icon.icns"
+  # Finder does not read ~/.zshrc, so keep another vault volume here.
+  if [[ "$AI_VAULT_VOL" != /Volumes/AIVault ]]; then volume="export AI_VAULT_VOL=$(printf %q "$AI_VAULT_VOL")"; fi
+  cat > "$contents/MacOS/ai-vault" <<APP
+#!/bin/bash
+$volume
+$(printf %q "$SCRIPT_DIR/ai-sandbox") ui && exit
+/usr/bin/osascript -e 'display alert "ai-vault could not open the dashboard" message "If you moved the ai-vault folder, run install.sh in it again. Otherwise run vault-ui in Terminal to see the error."' >/dev/null
+exit 1
+APP
+  chmod +x "$contents/MacOS/ai-vault"
+  codesign --force --sign - "$app" 2>/dev/null || true
+  touch "$app"  # Finder reloads the icon
+  echo "Installed $app"
+}
+
 cmd_ls() {
   if [[ ! -d "$AI_VAULT_VOL" ]]; then
     echo "AI Vault is currently locked ($AI_VAULT_VOL not mounted)."
@@ -338,6 +373,7 @@ main() {
     upgrade)         cmd_upgrade "$@" ;;
     ls)              cmd_ls "$@" ;;
     ui)              cmd_ui "$@" ;;
+    app)             cmd_app "$@" ;;
     container-net)   cmd_container_net "$@" ;;
     *)
       cat <<EOF
@@ -349,6 +385,7 @@ Subcommands:
   git-fingerprint <dir>           Fingerprint Git config, hooks and pointers in a project
   init-base                       Create golden 'vault-base' VM with Rosetta & OpenCode v2
   upgrade                         Upgrade OpenCode v2 in vault-base and rebuild ai-ephemeral
+  app [folder]                    Create ai-vault.app, which opens the dashboard (default: ~/Applications)
   ls                              List all VMs inside the encrypted AI Vault
   ui [--demo]                     Open the activity dashboard in your browser
   container-net                   Print Apple container default gateway & subnet
