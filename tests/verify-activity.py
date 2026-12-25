@@ -308,7 +308,8 @@ def check_files(volume):
 
 def check_page(volume, recorded):
     page = subprocess.Popen([sys.executable, "-I", str(ROOT / "bin/ai-vault-ui.py"), "--no-open"], stdout=subprocess.PIPE,
-                            text=True, cwd=volume, env={**os.environ, "AI_VAULT_VOL": str(volume), "PATH": "/usr/bin:/bin"})
+                            text=True, cwd=volume, env={**os.environ, "AI_VAULT_VOL": str(volume), "AI_VAULT_LIMA": str(volume / "lima"),
+                                 "PATH": "/usr/bin:/bin"})
     try:
         address, key = page.stdout.readline().strip().split("/#key=")
         port = int(address.rsplit(":", 1)[1])

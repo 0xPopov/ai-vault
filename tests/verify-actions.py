@@ -144,6 +144,19 @@ def check_machines(desk, folder):
     assert words() == ["vault-stop", "p-one"]
     press(buttons, "stop-all")
     assert words() == ["vault-stop", "--all"]
+    # Only a broken machine can be repaired, after a question. It also keeps the vault open.
+    assert "not broken" in press(buttons, "repair", "p-one", state="failed")["message"]
+    assert "does not exist" in press(buttons, "repair", "--all", state="failed")["message"]
+    machines[0]["status"] = "Broken"
+    assert "Repair p-one first" in press(buttons, "lock", state="failed")["message"]
+    desk.questions()
+    desk.answer(None)
+    press(buttons, "repair", "p-one", state="cancelled")
+    assert not ran and "force-stops" in desk.questions()[0][0]
+    desk.answer("")
+    press(buttons, "repair", "p-one")
+    assert words() == ["vault-repair", "p-one"]
+    machines[0]["status"] = "Running"
     desk.questions()
     desk.answer(None)
     press(buttons, "delete", "p-one", state="cancelled")
