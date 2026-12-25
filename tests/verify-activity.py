@@ -203,6 +203,37 @@ def check_proxy(volume, upstream):
     return log
 
 
+def check_ollama(volume, upstream):
+    log = start(volume, "--where", "vault", "--mode", "none", "--proxy", "1", "--", "opencode")
+    proxy = subprocess.Popen(
+        [sys.executable, str(ROOT / "bin/ai-proxy"), "--activity-file", log, "--upstream-override",
+         f"ollama=http://127.0.0.1:{upstream.server_port}"], stdout=subprocess.PIPE, text=True,
+        env={**os.environ, "USER": "", "AI_PROXY_CAP_TOKEN": CAP, "AI_PROXY_KEY_OLLAMA_API_KEY": KEY})
+    try:
+        port = json.loads(proxy.stdout.readline())["port"]
+
+        def post(path):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            c.request("POST", path, "{}", {"Authorization": f"Bearer {CAP}", "User-Agent": "opencode/1"})
+            r = c.getresponse()
+            return r.status, r.read()
+
+        answers["/v1/chat/completions"] = ("text/event-stream", CHAT)
+        for name, body in (("chat/completions", CHAT), ("messages", ANTHROPIC), ("responses", RESPONSES)):
+            assert post("/ollama/v1/" + name) == (200, body), name
+        for path in ("/ollama/api/pull", "/ollama/api/chat", "/ollama/v1/files"):
+            assert post(path)[0] == 403, path
+    finally:
+        proxy.send_signal(signal.SIGTERM)
+        proxy.wait(timeout=5)
+    recorded = events(log)
+    assert [e["provider"] for e in recorded if e["k"] == "model"] == ["ollama"] * 3, recorded
+    assert [e["text"] for e in recorded if e["k"] == "tool"][0] == "https://example.com/", recorded
+    assert len([e for e in recorded if e["k"] == "blocked"]) == 3 and KEY not in Path(log).read_text()
+    finish(log, "--status", "0")
+    os.unlink(log)
+
+
 def check_log_failure(upstream):
     """No log, no problem: the session must work the same."""
     proxy = subprocess.Popen(
@@ -373,6 +404,7 @@ with tempfile.TemporaryDirectory() as temporary:
     check_text()
     check_answers()
     recorded = check_proxy(vault, mock)
+    check_ollama(vault, mock)
     check_log_failure(mock)
     check_files(vault)
     check_page(vault, recorded)
