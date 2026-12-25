@@ -36,6 +36,7 @@ KEYS = {  # name: (label, Keychain service)
     "openai": ("OpenAI", "OPENAI_API_KEY"),
     "gemini": ("Gemini", "GEMINI_API_KEY"),
     "openrouter": ("OpenRouter", "OPENROUTER_API_KEY"),
+    "ollama": ("Ollama Cloud", "OLLAMA_API_KEY"),
     "github": ("GitHub", "AI_VAULT_SERVICE_GITHUB"),
 }
 TERMINAL = {  # name: (command, needs a folder, machine or vault it needs, last word to ask for)

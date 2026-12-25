@@ -26,12 +26,13 @@ provider_to_env() {
     openai)     echo "OPENAI_API_KEY" ;;
     gemini)     echo "GEMINI_API_KEY" ;;
     openrouter) echo "OPENROUTER_API_KEY" ;;
+    ollama)     echo "OLLAMA_API_KEY" ;;
     *)
       if service_names | grep -Fx -- "$1" >/dev/null; then
         echo "AI_VAULT_SERVICE_$(echo "$1" | tr 'a-z-' 'A-Z_')"
         return 0
       fi
-      echo "Unknown provider: $1 (supported: anthropic, openai, gemini, openrouter, github or a name from $AI_VAULT_SERVICES)" >&2
+      echo "Unknown provider: $1 (supported: anthropic, openai, gemini, openrouter, ollama, github or a name from $AI_VAULT_SERVICES)" >&2
       return 1
       ;;
   esac
@@ -44,7 +45,7 @@ cmd_keys() {
     set)
       local prov="${1:-}"
       if [[ -z "$prov" ]]; then
-        echo "Usage: ai-keys set <anthropic|openai|gemini|openrouter|github|service>" >&2
+        echo "Usage: ai-keys set <anthropic|openai|gemini|openrouter|ollama|github|service>" >&2
         return 1
       fi
       local env_var
@@ -76,7 +77,7 @@ cmd_keys() {
     rm|delete)
       local prov="${1:-}"
       if [[ -z "$prov" ]]; then
-        echo "Usage: ai-keys rm <anthropic|openai|gemini|openrouter|github|service>" >&2
+        echo "Usage: ai-keys rm <anthropic|openai|gemini|openrouter|ollama|github|service>" >&2
         return 1
       fi
       local env_var
@@ -86,7 +87,7 @@ cmd_keys() {
       ;;
     list|ls)
       printf "%-12s %-22s %s\n" "PROVIDER" "KEYCHAIN SERVICE" "STATUS"
-      for prov in anthropic openai gemini openrouter $(service_names); do
+      for prov in anthropic openai gemini openrouter ollama $(service_names); do
         local env_var status_str
         env_var="$(provider_to_env "$prov")"
         if [[ "$env_var" == AI_VAULT_SERVICE_* ]] && has_key_command "$prov"; then
@@ -100,7 +101,7 @@ cmd_keys() {
       done
       ;;
     *)
-      echo "Usage: ai-keys <list|set|rm> [anthropic|openai|gemini|openrouter|github|service]" >&2
+      echo "Usage: ai-keys <list|set|rm> [anthropic|openai|gemini|openrouter|ollama|github|service]" >&2
       return 1
       ;;
   esac

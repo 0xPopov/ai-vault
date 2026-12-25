@@ -107,6 +107,21 @@ PROVIDERS: Dict[str, ProviderSpec] = {
             ("POST", re.compile(r"^/v1/responses$")),
         ),
     ),
+    "ollama": ProviderSpec(  # the cloud service of ollama.com, not a local Ollama
+        name="ollama",
+        env_var="OLLAMA_API_KEY",
+        upstream_host="ollama.com",
+        upstream_port=443,
+        use_tls=True,
+        path_prefix="",
+        auth_header="Authorization",
+        auth_prefix="Bearer ",
+        allowed_routes=(
+            ("POST", re.compile(r"^/v1/chat/completions$")),
+            ("POST", re.compile(r"^/v1/responses$")),
+            ("POST", re.compile(r"^/v1/messages$")),
+        ),
+    ),
 }
 
 # Built-in rules for --github owner/repo. Read-only.
