@@ -1047,7 +1047,8 @@ EOF
   local run_status=0 prev_profile="${ITERM_PROFILE:-Default}"
   {
     _iterm_set_profile "AI Ephemeral"
-    container run --rm "${tty_args[@]}" --cpus "$AI_TMP_CPUS" --memory "$AI_TMP_MEMORY" \
+    # no-aaaa: the container network has no IPv6 route, and its DNS relay fails on long IPv6 answers.
+    container run --rm "${tty_args[@]}" --cpus "$AI_TMP_CPUS" --memory "$AI_TMP_MEMORY" --dns-option no-aaaa \
       "${mount_args[@]}" "${env_args[@]}" \
       ai-ephemeral "${cmd[@]}" "$@" || run_status=$?
   } always {
