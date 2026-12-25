@@ -177,9 +177,15 @@ _ai_proxy_build_env_pairs() {
   local port="$2"
   local cap_token="$3"
   local providers_csv="$4"
-  local -a pairs=()
+  local -a pairs=() opencode=()
   local prov
   for prov in ${(s:,:)providers_csv}; do
+    # OpenCode ignores most *_BASE_URL variables, so it also gets the addresses as configuration.
+    case "$prov" in
+      anthropic|openai|openrouter) opencode+=("$prov $prov/v1") ;;
+      gemini) opencode+=("google gemini/v1beta") ;;
+      ollama) opencode+=("ollama-cloud ollama/v1") ;;
+    esac
     case "$prov" in
       anthropic)
         pairs+=(
@@ -205,6 +211,12 @@ _ai_proxy_build_env_pairs() {
           "OPENROUTER_API_KEY=${cap_token}"
         )
         ;;
+      ollama)
+        pairs+=(
+          "OLLAMA_BASE_URL=http://${base_host}:${port}/ollama/v1"
+          "OLLAMA_API_KEY=${cap_token}"
+        )
+        ;;
       *)  # --github and --service
         pairs+=(
           "AI_VAULT_${${(U)prov}//-/_}_URL=http://${base_host}:${port}/${prov}"
@@ -213,6 +225,13 @@ _ai_proxy_build_env_pairs() {
         ;;
     esac
   done
+  if (( ${#opencode} )); then
+    local entry json=""
+    for entry in "${opencode[@]}"; do
+      json+=",\"${entry% *}\":{\"options\":{\"baseURL\":\"http://${base_host}:${port}/${entry#* }\"}}"
+    done
+    pairs+=("OPENCODE_CONFIG_CONTENT={\"provider\":{${json#,}}}")
+  fi
   printf '%s\n' "${pairs[@]}"
 }
 
@@ -678,6 +697,13 @@ EOF
   local prev_profile="${ITERM_PROFILE:-Default}"
   {
     _iterm_set_profile "AI Vault"
+    # The background server of OpenCode outlives a session and would keep its old address and token.
+    if (( ${#guest_env_args} )) && [[ ${1:-} == opencode && " $* " != *" --standalone "* && " $* " != *" --server"* ]]; then
+      case "${2:-}" in
+        run|mini) set -- opencode "$2" --standalone "${@:3}" ;;
+        ''|-*|.|/*) set -- opencode --standalone "${@:2}" ;;
+      esac
+    fi
     if [[ $os == macos ]]; then
       if (( $# )); then set -- zsh -lc 'exec "$@"' _ "$@"; else set -- zsh -l; fi
     fi
