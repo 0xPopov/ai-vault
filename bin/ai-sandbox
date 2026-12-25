@@ -279,7 +279,7 @@ cmd_upgrade() {
 }
 
 cmd_ui() {
-  export AI_VAULT_VOL AI_VAULT_LIMA
+  export AI_VAULT_VOL AI_VAULT_LIMA AI_VAULT_BUNDLE
   python3 -I "$SCRIPT_DIR/ai-vault-ui.py" "$@"
 }
 

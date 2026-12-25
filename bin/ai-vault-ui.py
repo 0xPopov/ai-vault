@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-vault-ui: a local, read-only dashboard of the activity log.
+vault-ui: a local dashboard with the activity log and a button for each ai-vault command.
 
 The page is served on 127.0.0.1 only. Guests cannot reach the Mac's loopback address. Every data
 request needs the random key of this run, and requests for another host name are refused, so other web
-pages cannot read the log. The server only reads: it cannot start, stop or change anything.
+pages cannot read the log or press a button. What the buttons can do is limited in ai_vault_actions.py.
 
 It stops by itself when no page has asked for data for 15 minutes.
 Zero external dependencies (Python 3 standard library only).
@@ -29,6 +29,7 @@ import urllib.parse
 HERE = Path(__file__).resolve().parent
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE))
+import ai_vault_actions  # noqa: E402
 import ai_vault_activity as activity  # noqa: E402
 
 FILES = {
@@ -40,6 +41,7 @@ FILES = {
 IDLE_SECONDS = 15 * 60
 MAX_REPLY_BYTES = 4 * 1024 * 1024
 VM_CACHE_SECONDS = 15
+MAX_REQUEST_BYTES = 1000
 HOUR = 3600 * 1000
 
 
@@ -186,6 +188,11 @@ class Machines:
                 self._cached = (time.monotonic(), value)
             return value
 
+    def fresh(self):
+        with self._lock:
+            self._cached = (0.0, None)
+        return self.list()
+
     def _ask(self):
         program = shutil.which("limactl") or shutil.which("limactl", path="/opt/homebrew/bin")
         if not program:
@@ -212,13 +219,15 @@ class Machines:
 class Server(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, volume, lima, port=0, demo=False):
+    def __init__(self, volume, lima, port=0, demo=False, bundle=""):
         super().__init__(("127.0.0.1", port), Handler)
         self.volume = volume
         self.demo = demo
         self.key = secrets.token_urlsafe(32)
         self.log = Log(os.path.join(volume, "activity"))
         self.machines = Machines(volume, lima)
+        self.actions = ai_vault_actions.Actions(volume, lima, bundle, self.machines.fresh)
+        self._last_job = None
         self.last_used = time.monotonic()
         self.hosts = {f"127.0.0.1:{self.server_port}", f"localhost:{self.server_port}"}
 
@@ -227,8 +236,23 @@ class Server(http.server.ThreadingHTTPServer):
         # The part after # never leaves the browser.
         return f"http://127.0.0.1:{self.server_port}/#key={self.key}"
 
+    def state(self):
+        job = None if self.demo else self.actions.view()
+        locked = self.actions.locking or not os.path.isdir(self.volume)
+        # A finished job may have changed the machines.
+        ended = job and job.get("ended") and job["id"]
+        list_machines = self.machines.list
+        if ended and ended != self._last_job:
+            self._last_job, list_machines = ended, self.machines.fresh
+        return {
+            "now": activity.now_ms(), "locked": locked, "demo": self.demo, "job": job,
+            "setup": DEMO_SETUP if self.demo else self.actions.setup(),
+            "sessions": [] if locked else self.log.sessions(),
+            "machines": [] if locked else DEMO_MACHINES if self.demo else list_machines(),
+        }
+
     def stop_when_idle(self):
-        while time.monotonic() - self.last_used < IDLE_SECONDS:
+        while self.actions.busy or time.monotonic() - self.last_used < IDLE_SECONDS:
             time.sleep(5)
         self.shutdown()
 
@@ -260,11 +284,61 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def _json(self, status, value):
         self._send(status, json.dumps(value).encode())
 
+    def _allowed_host(self):
+        # Another web page can point its own host name at 127.0.0.1. Its requests carry that name.
+        if self.headers.get("Host") in self.server.hosts:
+            return True
+        self._json(403, {"error": "wrong_host"})
+        return False
+
+    def _has_key(self):
+        key = self.headers.get("X-Vault-Key") or ""
+        if hmac.compare_digest(key.encode("utf-8", "replace"), self.server.key.encode()):
+            self.server.last_used = time.monotonic()
+            return True
+        self._json(401, {"error": "wrong_key"})
+        return False
+
+    def do_POST(self):
+        """One button: {"action": name, "target": name}. The answer comes with the next /api/state."""
+        self.close_connection = True  # a refused request may have an unread body
+        if not self._allowed_host():
+            return
+        if self.headers.get("Origin") != "http://" + self.headers["Host"]:
+            self._json(403, {"error": "wrong_origin"})
+            return
+        if not self._has_key():
+            return
+        if self.path != "/api/action":
+            self._json(404, {"error": "not_found"})
+            return
+        if self.server.demo:
+            self._json(403, {"error": "demo", "message": "The buttons do nothing with sample data."})
+            return
+        try:
+            size = int(self.headers.get("Content-Length", ""))
+            if not 0 < size <= MAX_REQUEST_BYTES:
+                raise ValueError
+            body = json.loads(self.rfile.read(size))
+            action, target = body["action"], body.get("target", "")
+            if not isinstance(action, str) or not isinstance(target, str):
+                raise ValueError
+        except (AttributeError, KeyError, RecursionError, TypeError, ValueError):
+            self._json(400, {"error": "invalid_request"})
+            return
+        if action == "cancel":
+            self.server.actions.cancel()
+        else:
+            try:
+                self.server.actions.start(action, target)
+            except ai_vault_actions.Refused as error:
+                self._json(409, {"error": "refused", "message": str(error)})
+                return
+        self._json(202, {})
+
     def do_GET(self):
         server = self.server
-        # Another web page can point its own host name at 127.0.0.1. Its requests carry that name.
-        if self.headers.get("Host") not in server.hosts:
-            self._json(403, {"error": "wrong_host"})
+        if not self._allowed_host():
             return
         try:
             url = urllib.parse.urlsplit(self.path)
@@ -276,20 +350,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             name, content_type = FILES[url.path]
             self._send(200, (HERE.parent / "ui" / name).read_bytes(), content_type)
             return
-        key = self.headers.get("X-Vault-Key") or ""
-        if not hmac.compare_digest(key.encode("utf-8", "replace"), server.key.encode()):
-            self._json(401, {"error": "wrong_key"})
+        if not self._has_key():
             return
-        server.last_used = time.monotonic()
-        locked = not os.path.isdir(server.volume)
         if url.path == "/api/state":
-            self._json(200, {
-                "now": activity.now_ms(), "locked": locked, "demo": server.demo,
-                "sessions": server.log.sessions(),
-                "machines": [] if locked else DEMO_MACHINES if server.demo else server.machines.list(),
-            })
+            self._json(200, server.state())
         elif url.path == "/api/session":
             try:
+                if server.actions.locking:
+                    raise KeyError
                 events, offset, more = server.log.read(query.get("id", ""), int(query.get("offset", "0")))
             except (KeyError, OSError, ValueError):
                 self._json(404, {"error": "not_found"})
@@ -307,6 +375,8 @@ DEMO_MACHINES = [
     {"name": "p-website-91be", "status": "Stopped", "cpus": 4, "memory": 6 << 30, "disk": 80 << 30, "mount": None},
     {"name": "vault-base", "status": "Stopped", "cpus": 6, "memory": 12 << 30, "disk": 100 << 30, "mount": None},
 ]
+DEMO_SETUP = {"vault": True, "keys": {name: name in ("anthropic", "openai")
+                                      for name in ai_vault_actions.KEYS}}
 DEMO_STEPS = {
     "fix": [("read", "Read", "src/cart/total.ts"), ("read", "Grep", "applyDiscount  in src"),
             ("command", "Bash", "npm test -- cart"), ("edit", "Edit", "src/cart/total.ts"),
@@ -413,7 +483,8 @@ def serve(args):
         demo_folder = tempfile.TemporaryDirectory(prefix="vault-ui-demo.")
         volume = demo_folder.name
         make_demo(volume)
-    server = Server(volume, lima, args.port, args.demo)
+    bundle = os.environ.get("AI_VAULT_BUNDLE") or os.path.expanduser("~/.ai-vault.sparsebundle")
+    server = Server(volume, lima, args.port, args.demo, bundle)
     os.chdir("/")  # do not keep the project or the vault volume busy
     print(server.url, flush=True)
     if args.background:
@@ -429,6 +500,7 @@ def serve(args):
         pass
     finally:
         server.server_close()
+        server.actions.close()
         if demo_folder:
             demo_folder.cleanup()
 
@@ -447,7 +519,7 @@ def open_browser(url):
 
 
 def main():
-    parser = argparse.ArgumentParser(prog="vault-ui", description="See which agent did what, and when.")
+    parser = argparse.ArgumentParser(prog="vault-ui", description="Control ai-vault and see which agent did what.")
     parser.add_argument("--demo", action="store_true", help="show sample data instead of your own")
     parser.add_argument("--no-open", action="store_true", help="stay in the terminal and only print the address")
     parser.add_argument("--port", type=int, default=0, help="use this port instead of a free one")
