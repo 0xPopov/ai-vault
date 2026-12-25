@@ -647,7 +647,7 @@ EOF
     ready_file="$(mktemp -d "${TMPDIR:-/tmp}/ai-proxy.XXXXXX")/ready" || return 1
     # `print` is a builtin, so the keys never appear in process arguments or the environment.
     print -r -- "$service_keys" | AI_PROXY_CAP_TOKEN="$cap_token" "$AI_VAULT_HOME/bin/ai-proxy" --keys-stdin \
-      --bind 127.0.0.1 --port 0 --ready-file "$ready_file" --activity-file "$activity" "${proxy_args[@]}" >/dev/null 2>&1 &
+      --stop-with-pid $$ --bind 127.0.0.1 --port 0 --ready-file "$ready_file" --activity-file "$activity" "${proxy_args[@]}" >/dev/null 2>&1 &
     proxy_pid=$!
     service_keys=""
 
@@ -1068,7 +1068,7 @@ EOF
     ready_file="$(mktemp -d "${TMPDIR:-/tmp}/ai-proxy-tmp.XXXXXX")/ready" || return 1
 
     AI_PROXY_CAP_TOKEN="$cap_token" "$AI_VAULT_HOME/bin/ai-proxy" \
-      --bind "$bridge_ip" --port 0 \
+      --stop-with-pid $$ --bind "$bridge_ip" --port 0 \
       --allow-cidr "$bridge_subnet" --fallback-bind-any \
       --ready-file "$ready_file" --activity-file "$activity" >/dev/null 2>&1 &
     proxy_pid=$!
