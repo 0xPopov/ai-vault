@@ -471,15 +471,16 @@ function columns(buckets) {
 
 function machines(withButtons) {
   const list = state.machines, size = (bytes) => bytes ? `${Math.round(bytes / 2 ** 30)} GB` : "";
-  const running = (vm) => vm.status === "Running", base = (vm) => ["vault-base", "vault-base-macos"].includes(vm.name);
+  const running = (vm) => vm.status === "Running", broken = (vm) => vm.status === "Broken", base = (vm) => ["vault-base", "vault-base-macos"].includes(vm.name);
   return el("section", {}, el("div", { class: "head" }, el("h2", {}, "Virtual machines"),
     withButtons && list && list.some(running) ? button("Stop all", "stop-all") : null),
   el("div", { class: "card scroll" }, !list ? el("p", { class: "quiet" }, "The list is not available: Lima is not installed or did not answer.")
     : !list.length ? el("p", { class: "quiet" }, "No virtual machines yet.")
       : el("table", {}, el("tr", {}, ["Name", "State", "CPUs", "Memory", "Disk limit", "Folder it can change on your Mac", ...(withButtons ? [""] : [])].map((h) => el("th", {}, h))),
-        list.map((vm) => el("tr", {}, el("td", { class: "mono" }, vm.name || ""), el("td", {}, el("span", { class: "pill" }, el("span", { class: `dot ${running(vm) ? "running" : ""}` }), vm.status || "Unknown")),
+        list.map((vm) => el("tr", {}, el("td", { class: "mono" }, vm.name || ""), el("td", {}, el("span", { class: "pill" }, el("span", { class: `dot ${running(vm) ? "running" : broken(vm) ? "interrupted" : ""}` }), vm.status || "Unknown")),
           el("td", {}, String(vm.cpus || "")), el("td", {}, size(vm.memory)), el("td", {}, size(vm.disk)), el("td", { class: vm.mount ? "mono" : "quiet" }, vm.mount || "None"),
-          withButtons ? el("td", {}, el("div", { class: "buttons" }, running(vm) ? button("Stop", "stop", vm.name) : null, base(vm) ? null : button("Delete", "delete", vm.name, { danger: true }))) : null)))));
+          withButtons ? el("td", {}, el("div", { class: "buttons" }, running(vm) ? button("Stop", "stop", vm.name) : null, broken(vm) ? button("Repair", "repair", vm.name) : null, base(vm) ? null : button("Delete", "delete", vm.name, { danger: true }))) : null)))),
+  withButtons && list && list.some(broken) ? el("p", { class: "quiet" }, "Broken means that a machine no longer answers, for example because the AIVault disk was ejected in Finder while it was running. Repair force-stops it so that it can start again. It does not delete its files.") : null);
 }
 
 // ---------------------------------------------------------------- one session
