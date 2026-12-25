@@ -297,7 +297,7 @@ def check_page(volume, recorded):
         assert get("/api/state")[0] == 401 and get("/api/state", X_Vault_Key="x")[0] == 401
         assert get("/api/state", X_Vault_Key=key, Host=f"evil.example:{port}")[0] == 403  # DNS rebinding
         assert get("/", Host="evil.example")[0] == 403
-        assert get("/api/state", "POST", X_Vault_Key=key)[0] == 501
+        assert get("/api/action", "POST", X_Vault_Key=key)[0] == 403  # no Origin: see verify-actions.py
         for path in ("/../bin/ai-proxy", "/%2e%2e/README.md", "/style.css/../app.py"):
             assert get(path, X_Vault_Key=key)[0] == 404, path
         session = Path(recorded).stem
@@ -378,4 +378,4 @@ with tempfile.TemporaryDirectory() as temporary:
     check_page(vault, recorded)
     check_sources()
 mock.shutdown()
-print("PASS: agent actions are recorded without secrets or contents; the dashboard is private and read-only")
+print("PASS: agent actions are recorded without secrets or contents; the dashboard is private")
