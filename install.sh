@@ -74,7 +74,7 @@ if [[ -d "/Applications/iTerm.app" ]]; then
   cp "$REPO_ROOT/iterm2/ai-sandbox.json" "$ITERM_DIR/ai-sandbox.json"
 fi
 
-echo "==> Installing the ai-vault app (opens the dashboard)..."
+echo "==> Installing the ai-vault app (buttons for each command, and the activity log)..."
 "$REPO_ROOT/bin/ai-sandbox" app || true
 
 echo "==> Wiring shell integration into ~/.zshrc..."
@@ -103,19 +103,7 @@ fi
 echo ""
 echo "ai-vault installed successfully!"
 echo ""
-echo "Next steps:"
-echo "  1. Reload your shell:   source ~/.zshrc"
-if [[ ! -e "$HOME/.ai-vault.sparsebundle" ]]; then
-  echo "  2. Create your encrypted AES-256 Vault volume (do NOT save passphrase in Keychain):"
-  echo "       diskutil image create blank --encrypt --format UDSB --size 150g \\"
-  echo "         --volumeName AIVault --fs APFS ~/.ai-vault.sparsebundle"
-  echo "       diskutil image attach ~/.ai-vault.sparsebundle"
-  echo "  3. Initialize the golden base VM (with Rosetta & OpenCode v2):"
-  echo "       vault-init-base"
-fi
-echo "  4. Store cloud API keys in macOS Keychain for the host-side credential proxy:"
-echo "       ai-keys set anthropic   # or openai | gemini | openrouter"
-echo "  5. Enter a project and launch:"
-echo "       cd ~/repos/my-project && oc"
-echo "  6. See what your agents did (vault-ui --demo shows sample data):"
-echo "       vault-ui   # or open the ai-vault app"
+echo "Next: open the ai-vault app and follow the buttons (Create your vault, Unlock it, ...):"
+echo "    open ~/Applications/ai-vault.app"
+echo ""
+echo "Or use the commands from the README in a new Terminal window. vault-ui --demo shows sample data."
