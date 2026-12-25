@@ -26,6 +26,16 @@ if ! command -v brew >/dev/null 2>&1; then
   echo "Error: Homebrew is required. Install from https://brew.sh" >&2
   exit 1
 fi
+# The image builder and the base VM run x86_64 programs with Rosetta. Without it both fail with a VM error.
+has_rosetta() { arch -x86_64 /usr/bin/true 2>/dev/null; }
+if ! has_rosetta; then
+  echo "==> Installing Apple's Rosetta (Apple asks you to accept its license)..."
+  if [[ -t 0 ]]; then softwareupdate --install-rosetta || true; fi
+  if ! has_rosetta; then
+    echo "Error: Rosetta is required. Run this in Terminal, then ./install.sh again: softwareupdate --install-rosetta" >&2
+    exit 1
+  fi
+fi
 
 chmod +x "$REPO_ROOT/bin/ai-proxy" "$REPO_ROOT/bin/ai-sandbox" "$REPO_ROOT/tests/verify.sh"
 
@@ -42,7 +52,8 @@ if (( ! SKIP_BREW )); then
     brew services start container
     sleep 2
   fi
-  if ! container system kernel list 2>/dev/null | grep -qi "default"; then
+  # There is no command to list kernels, and setting the same one again is an error.
+  if [[ ! -e "$HOME/Library/Application Support/com.apple.container/kernels/default.kernel-arm64" ]]; then
     container system kernel set --recommended
   fi
 fi
@@ -61,6 +72,9 @@ if [[ -d "/Applications/iTerm.app" ]]; then
   mkdir -p "$ITERM_DIR"
   cp "$REPO_ROOT/iterm2/ai-sandbox.json" "$ITERM_DIR/ai-sandbox.json"
 fi
+
+echo "==> Installing the ai-vault app (opens the dashboard)..."
+"$REPO_ROOT/bin/ai-sandbox" app || true
 
 echo "==> Wiring shell integration into ~/.zshrc..."
 ZSHRC="$HOME/.zshrc"
@@ -103,4 +117,4 @@ echo "       ai-keys set anthropic   # or openai | gemini | openrouter"
 echo "  5. Enter a project and launch:"
 echo "       cd ~/repos/my-project && oc"
 echo "  6. See what your agents did (vault-ui --demo shows sample data):"
-echo "       vault-ui"
+echo "       vault-ui   # or open the ai-vault app"

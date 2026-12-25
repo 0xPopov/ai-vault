@@ -1,3 +1,5 @@
+<img src="ui/icon.svg" alt="" width="96" align="right">
+
 # ai-vault
 
 Run AI coding agents (OpenCode, Claude Code, Codex, and others) in isolated, encrypted virtual machines on your **Apple Silicon Mac (macOS 26+)**—without exposing your home folder, SSH keys, local Mac services, or raw API keys.
@@ -53,6 +55,7 @@ flowchart LR
 ### Requirements
 - Apple Silicon Mac (`arm64`) running **macOS 26+**
 - [Homebrew](https://brew.sh)
+- Apple's **Rosetta** (`./install.sh` starts its installation if it is missing)
 - **Lima 2.3+** and **upstream `rsync` 3.5.2+** (installed automatically by `./install.sh`; macOS's built-in `openrsync` is not used)
 - *(Optional)* **iTerm2** for automatic subtle background tinting and corner badges (`VAULT VM` / `EPHEMERAL`)
 
@@ -135,6 +138,8 @@ When returning files from `ai-tmp --copy`, devices, special files (FIFOs/sockets
 vault-ui          # opens the dashboard in your browser
 vault-ui --demo   # the same with sample data, works before you set anything up
 ```
+
+You can also open the **ai-vault** app with Spotlight or keep it in the Dock. `./install.sh` puts it in `~/Applications`.
 
 The dashboard shows running and past sessions, a timeline for each one, and every command, file edit, web request and blocked request with its time. It updates while an agent works.
 
