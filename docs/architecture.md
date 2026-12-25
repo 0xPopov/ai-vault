@@ -65,6 +65,13 @@ Keychain. The guest cannot change the command, because it is part of the protect
 - Commit local work before running unattended agent tasks on a live-mounted `$PWD`.
 - Perform `git push` from your Mac host (or use a fine-grained single-repo token).
 
+### 5. Activity Log & Dashboard (`vault-ui`)
+- **Recorded on the host only.** `shell/ai-sandbox.zsh` writes the start, end, exit status and changed files of a session. `ai-proxy` reads the tool calls in the provider's answers while they stream through (Anthropic Messages, OpenAI Responses and Chat Completions, Gemini), and writes calls to other services and refused requests. For readable answers it reduces `Accept-Encoding` to `gzip` or `identity`; the bytes are passed on unchanged. A guest has no access to the log.
+- **What a guest can influence:** `User-Agent` (the agent name) and whether a result is reported as done or failed. The tool calls come from the provider. They show what was requested, not that it ran or what a program did afterwards. Host file dates are limited to the session time. A write that restores size and date is listed as "touched" because of its `ctime`.
+- **Limits:** Each kind of event has its own budget (for example 500 refused requests), so a flood of one kind cannot push out another. The number of missing events is recorded. Answers over 8 MB are passed on but marked as not read. A failure of the log never stops a session.
+- **Storage:** `<vault volume>/activity/<session>.jsonl`, mode 0600, opened only for each write so that the volume can be ejected. Secrets known to the proxy are replaced, others by patterns (best effort).
+- **Page:** `bin/ai-vault-ui.py` binds to `127.0.0.1`, which guests cannot reach, accepts only `GET`, checks `Host` against DNS rebinding and needs a random key per run. The key is in the URL fragment and is moved to `sessionStorage`. A strict Content Security Policy allows only the page's own files, and logged text is inserted only as text. The server stops after 15 minutes without a page.
+
 ## Experimental macOS project VMs
 
 A separate stopped `vault-base-macos` supplies short `m-` project names.
