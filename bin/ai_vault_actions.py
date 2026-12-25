@@ -113,7 +113,8 @@ class Actions:
         self._scripts = None
         self._actions = {
             "create": self._create, "unlock": self._unlock, "lock": self._lock_vault, "setup-vm": self._setup_vm,
-            "upgrade": self._upgrade, "stop": self._stop, "stop-all": self._stop_all, "delete": self._delete,
+            "upgrade": self._upgrade, "stop": self._stop, "stop-all": self._stop_all, "repair": self._repair,
+            "delete": self._delete,
             "key-set": self._key_set, "key-remove": self._key_remove, "terminal": self._terminal,
         }
 
@@ -279,9 +280,15 @@ class Actions:
     def _running(self):
         return [vm["name"] for vm in self.machines() or [] if vm.get("status") == "Running"]
 
+    def _broken(self):
+        return [vm["name"] for vm in self.machines() or [] if vm.get("status") == "Broken"]
+
     def _lock_vault(self, _):
         if not self._unlocked():
             return "The vault is already locked."
+        broken = self._broken()
+        if broken:
+            raise Refused(f"Repair {', '.join(broken)} first. The vault cannot be locked while a machine is broken.")
         running = self._running()
         if running:
             self._ask(CONFIRM, f"Lock the vault? This stops {', '.join(running)} and the agents in there.",
@@ -333,6 +340,15 @@ class Actions:
         self._need_unlocked()
         self._shell("vault-stop", "--all", failed="Not every machine could be stopped.")
         return "All machines are stopped."
+
+    def _repair(self, name):
+        self._known(name)
+        if name not in self._broken():
+            raise Refused(f"{name} is not broken any more. Nothing was changed.")
+        self._ask(CONFIRM, f"Repair {name}? This force-stops the machine and cuts off programs that still run in it. "
+                           "Its files and your project folder stay.", "Repair")
+        self._shell("vault-repair", name, failed=f"{name} could not be repaired.")
+        return f"{name} is stopped and can start again. Start an agent in its project folder."
 
     def _delete(self, name):
         if self._known(name) in BASES:
