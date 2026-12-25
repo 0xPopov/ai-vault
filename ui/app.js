@@ -235,7 +235,7 @@ function render() {
 
 // ---------------------------------------------------------------- buttons
 
-const KEYS = [["anthropic", "Anthropic"], ["openai", "OpenAI"], ["gemini", "Gemini"], ["openrouter", "OpenRouter"], ["github", "GitHub"]];
+const KEYS = [["anthropic", "Anthropic"], ["openai", "OpenAI"], ["gemini", "Gemini"], ["openrouter", "OpenRouter"], ["ollama", "Ollama Cloud"], ["github", "GitHub"]];
 const BASE = "vault-base", MAC = "vault-base-macos"; // the machine that a command needs
 const AGENTS = [["In a project's own machine", [
   ["opencode", "Start an agent", "oc", "OpenCode works in a project folder you choose. Its changes reach the folder at once.", BASE],
@@ -492,7 +492,7 @@ function notes(s) {
   if (s.where !== "pull") {
     if (!s.proxy) list.push(["info", "Started with --no-proxy. The AI traffic did not pass through your Mac, so commands and edits are not visible here."]);
     else if (!s.notes.includes("proxy")) list.push(["warning", "The proxy did not start, so commands and edits are not visible here."]);
-    else if (!(s.providers || []).some((p) => ["anthropic", "openai", "gemini", "openrouter"].includes(p))) list.push(["info", "No AI key was active in this session. Commands and edits of an agent with its own sign-in are not visible here."]);
+    else if (!(s.providers || []).some((p) => ["anthropic", "openai", "gemini", "openrouter", "ollama"].includes(p))) list.push(["info", "No AI key was active in this session. Commands and edits of an agent with its own sign-in are not visible here."]);
   }
   if (s.counts.unread) list.push(["warning", `${plural(s.counts.unread, "AI answer")} could not be read completely. Some actions may be missing.`]);
   if (s.notes.includes("nofiles")) list.push(["info", "The folder has too many files to compare, so changed files are not listed."]);
