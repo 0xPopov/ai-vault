@@ -33,6 +33,7 @@ h2 { font-size: 15px; font-weight: 600; }
 
 .top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 12px 20px; background: var(--surface); border-bottom: 1px solid var(--border); }
 .brand { white-space: nowrap; font-weight: 650; font-size: 15px; text-decoration: none; margin-right: auto; }
+.brand img { margin: -8px 7px -8px -3px; vertical-align: middle; }
 .brand span { color: var(--ink2); font-weight: 400; }
 .pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border: 1px solid var(--border); border-radius: 99px; font-size: 12.5px; white-space: nowrap; }
 .pill.warn { background: color-mix(in srgb, var(--warning) 18%, transparent); }
