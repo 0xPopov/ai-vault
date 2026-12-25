@@ -95,6 +95,7 @@ ai-keys set anthropic     # prompts with hidden input (supports keys up to 1,000
 ai-keys set openai
 ai-keys set gemini
 ai-keys set openrouter
+ai-keys set ollama        # Ollama Cloud, key from https://ollama.com/settings/keys
 
 ai-keys list              # check which keys are saved
 ai-keys rm <name>         # delete a saved key
