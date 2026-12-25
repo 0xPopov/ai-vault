@@ -62,7 +62,8 @@ fi
 
 if (( ! SKIP_BUILD )); then
   echo "==> Building ai-ephemeral microVM image (Node 22 + OpenCode v2)..."
-  container build -t ai-ephemeral "$REPO_ROOT/docker"
+  # The container network has no IPv6 route, and its DNS relay fails on long IPv6 answers (registry.npmjs.org).
+  container build --dns-option no-aaaa -t ai-ephemeral "$REPO_ROOT/docker"
   container builder stop >/dev/null 2>&1 || true
 fi
 
