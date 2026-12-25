@@ -302,6 +302,7 @@ cmd_app() {
   plutil -insert CFBundleExecutable -string ai-vault "$plist"
   plutil -insert CFBundleIconFile -string icon "$plist"
   plutil -insert LSUIElement -bool true "$plist"  # it only opens the browser
+  plutil -insert LSArchitecturePriority -json "[\"arm64\"]" "$plist"  # else macOS asks for Rosetta to run a script
   cp "$REPO_ROOT/ui/icon.icns" "$contents/Resources/icon.icns"
   # Finder does not read ~/.zshrc, so keep another vault volume here.
   if [[ "$AI_VAULT_VOL" != /Volumes/AIVault ]]; then volume="export AI_VAULT_VOL=$(printf %q "$AI_VAULT_VOL")"; fi
