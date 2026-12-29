@@ -115,4 +115,27 @@ finally:
     proxy.terminate()
     proxy.wait(timeout=5)
     mock.shutdown()
+
+# A closed terminal window skips the cleanup of the session. The proxy must not outlive it with the keys.
+shell = subprocess.Popen(["/bin/sleep", "60"])
+gone = subprocess.Popen(["/usr/bin/true"])
+gone.wait()
+for owner in (shell, gone):
+    proxy = subprocess.Popen(
+        [sys.executable, str(ROOT / "bin/ai-proxy"), "--stop-with-pid", str(owner.pid)], stdout=subprocess.PIPE,
+        env={**os.environ, "USER": "", "AI_PROXY_CAP_TOKEN": CAP, "AI_PROXY_KEY_ANTHROPIC_API_KEY": "REAL"})
+    try:
+        assert proxy.stdout.readline()
+        if owner is shell:
+            try:
+                proxy.wait(timeout=1)
+                raise AssertionError("stopped while its terminal was open")
+            except subprocess.TimeoutExpired:
+                pass
+            shell.kill()
+            shell.wait()
+        proxy.wait(timeout=5)
+    finally:
+        proxy.kill()
+        shell.kill() if owner is gone else None
 print("PASS: malformed, oversized and path-rewriting requests are refused; broken streams stay broken")

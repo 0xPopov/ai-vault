@@ -1,3 +1,5 @@
+<img src="ui/icon.svg" alt="" width="96" align="right">
+
 # ai-vault
 
 Run AI coding agents (OpenCode, Claude Code, Codex, and others) in isolated, encrypted virtual machines on your **Apple Silicon Mac (macOS 26+)**—without exposing your home folder, SSH keys, local Mac services, or raw API keys.
@@ -53,6 +55,7 @@ flowchart LR
 ### Requirements
 - Apple Silicon Mac (`arm64`) running **macOS 26+**
 - [Homebrew](https://brew.sh)
+- Apple's **Rosetta** (`./install.sh` starts its installation if it is missing)
 - **Lima 2.3+** and **upstream `rsync` 3.5.2+** (installed automatically by `./install.sh`; macOS's built-in `openrsync` is not used)
 - *(Optional)* **iTerm2** for automatic subtle background tinting and corner badges (`VAULT VM` / `EPHEMERAL`)
 
@@ -64,7 +67,12 @@ cd ai-vault
 source ~/.zshrc
 ```
 
-### Step 2: Create Your Encrypted Vault Disk
+### Step 2: Set Up with Buttons
+Open the **ai-vault** app (Spotlight, or run `vault-ui`) and follow the steps on the page: **Create your vault**, **Unlock it**, **Set up the first virtual machine**, **Add an API key**. Passphrases and keys are typed in macOS windows, not in the page.
+
+That's all. Steps 3 and 4 are the same in Terminal, if you prefer commands.
+
+### Step 3: Create Your Encrypted Vault Disk in Terminal
 Choose a strong passphrase when prompted. **Do not** save it to Keychain if you want the vault to require your passphrase every time you unlock it.
 
 *(Use `--size 300g` instead of `150g` if you also plan to run experimental macOS VMs.)*
@@ -79,7 +87,7 @@ vault-init-base
 
 `vault-init-base` creates one clean Ubuntu base VM (`vault-base`) with dev tools, Node, OpenCode v2, and Rosetta. Every project VM clones from it in seconds.
 
-### Step 3: Save Your Cloud API Keys
+### Step 4: Save Your Cloud API Keys in Terminal
 Your keys are stored in **macOS Keychain** and never enter any VM.
 
 ```bash
@@ -87,6 +95,7 @@ ai-keys set anthropic     # prompts with hidden input (supports keys up to 1,000
 ai-keys set openai
 ai-keys set gemini
 ai-keys set openrouter
+ai-keys set ollama        # Ollama Cloud, key from https://ollama.com/settings/keys
 
 ai-keys list              # check which keys are saved
 ai-keys rm <name>         # delete a saved key
@@ -95,6 +104,8 @@ ai-keys rm <name>         # delete a saved key
 ---
 
 ## Everyday Commands
+
+Each command below also has a button on the **Controls** page of the ai-vault app (`vault-ui`).
 
 ### 1. Persistent Project VMs (`vault` and `oc`)
 Run these from inside any project folder:
@@ -106,7 +117,9 @@ Run these from inside any project folder:
 | `vault --name worker-2` | Start a second independent VM for the same project |
 | `oc --shared` | Use one shared `vault` VM instead of one VM per project |
 | `vault-ls` | List all VMs, their status, CPU/RAM, and mounted folders |
+| `vault-ui` | Open the dashboard: a button for each command, and which agent did what, and when (`vault-ui --demo` shows sample data) |
 | `vault-stop` | Stop the current project's VM (or `vault-stop --all` for every VM) |
+| `vault-repair <vm>` | Force-stop a VM that Lima shows as `Broken`, so that it can start again. Its disk is kept |
 | `vault-rm` | Delete the current project's VM (or `vault-rm <name>`) |
 | `vault-lock` | Verify every VM is stopped, then lock and re-encrypt the vault disk |
 | `vault-upgrade` | Update OpenCode in `vault-base` and rebuild the `ai-tmp` image |
@@ -125,6 +138,29 @@ Need a quick, disposable sandbox that vanishes as soon as you quit?
 | `ai-tmp shell` | Drop into `bash` instead of OpenCode |
 
 When returning files from `ai-tmp --copy`, devices, special files (FIFOs/sockets), and `.git` entries (any letter case) are always skipped. If `--apply` hits an error, your edited copy is kept and its path is printed so nothing is lost. Files on the exclusion list (`config/copy-excludes` and `.vaultignore`) are never applied; if the agent created some, the copy is kept too.
+
+---
+
+## The ai-vault App (`vault-ui`)
+
+```bash
+vault-ui          # opens the dashboard in your browser
+vault-ui --demo   # the same with sample data, works before you set anything up
+```
+
+You can also open the **ai-vault** app with Spotlight or keep it in the Dock. `./install.sh` puts it in `~/Applications`.
+
+**Controls** has the setup steps and a button for each command: lock and unlock, stop or delete a machine, save or remove a key, start an agent. Agents open in a Terminal window, after you choose the project folder. Custom services (`--service`, `ai-keys set <service>`) and `--no-proxy` for Linux are only available in Terminal.
+
+**Activity** shows running and past sessions, a timeline for each one, and every command, file edit, web request and blocked request with its time. It updates while an agent works.
+
+- **Works with any agent that uses your keys through the proxy:** OpenCode, Claude Code, Codex and others. Nothing is installed in the VM, and an agent cannot edit the log.
+- **Private:** The log is in the encrypted vault (`/Volumes/AIVault/activity`), so `vault-lock` locks it too. The page is only reachable from your Mac.
+- **What the buttons cannot do:** The page can only choose from a fixed list of actions. It cannot send a command, a folder or a secret. Passphrases, keys and folders are asked for in macOS windows, and deleting a machine or a key needs your confirmation there.
+- **What is stored:** commands, file paths, web addresses, blocked requests, token counts, and the files that changed in a live folder. Prompts, answers, file contents and command output are not stored. Known keys and typical secrets in commands are replaced with `[hidden]`, but this is pattern matching: a password in an unusual form can stay visible.
+- **What you do not see:** With `--no-proxy` or an agent's own subscription sign-in, the AI traffic does not pass through your Mac, so you only see the session and its changed files. The list shows what the AI asked the agent to do. What a program does after it starts is not visible.
+- `ai-tmp` is recorded only while the vault is unlocked.
+- **Turn it off:** `export AI_VAULT_ACTIVITY=off`. **Delete the log:** `rm -r /Volumes/AIVault/activity`. Nothing is deleted automatically.
 
 ---
 

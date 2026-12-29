@@ -31,8 +31,13 @@ With `ai-proxy`:
 | `/openai` | `https://api.openai.com` | `Authorization: Bearer` | `POST /v1/responses`, `POST /v1/chat/completions` |
 | `/gemini` | `https://generativelanguage.googleapis.com` | `x-goog-api-key` | `POST /v1beta/models/*:generateContent`, `*:streamGenerateContent` |
 | `/openrouter` | `https://openrouter.ai/api` | `Authorization: Bearer` | `POST /v1/chat/completions`, `POST /v1/responses` |
+| `/ollama` | `https://ollama.com` (Ollama Cloud) | `Authorization: Bearer` | `POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1/messages` |
 | `/github` (only with `--github owner/repo`) | `https://api.github.com/repos/<owner>/<repo>` | `Authorization: Bearer` | `GET` for `/issues`, `/pulls`, `/actions/runs` and selected subpaths (`GITHUB_ALLOW` in `bin/ai-proxy`) |
 | `/<name>` (only with `--service <name>`) | `url` from the host's `services.json` | Set per service | `allow` rules from `services.json` |
+
+OpenCode ignores most `*_BASE_URL` variables, so it also gets the proxy addresses through `OPENCODE_CONFIG_CONTENT`. Its
+background server keeps the address and token of the session that started it. `oc` therefore starts it with `--standalone`.
+In a `vault` shell, use `opencode --standalone`.
 
 Services use the same rules as `--github`. The definition file and the key stay on the host. Every
 `vault` and `ai-tmp` start is refused if the project contains that file or the file has a hard link. This also
@@ -64,6 +69,17 @@ Keychain. The guest cannot change the command, because it is part of the protect
 - Never forward `SSH_AUTH_SOCK` into VMs or containers.
 - Commit local work before running unattended agent tasks on a live-mounted `$PWD`.
 - Perform `git push` from your Mac host (or use a fine-grained single-repo token).
+
+### 5. Activity Log & Dashboard (`vault-ui`)
+- **Recorded on the host only.** `shell/ai-sandbox.zsh` writes the start, end, exit status and changed files of a session. `ai-proxy` reads the tool calls in the provider's answers while they stream through (Anthropic Messages, OpenAI Responses and Chat Completions, Gemini), and writes calls to other services and refused requests. For readable answers it reduces `Accept-Encoding` to `gzip` or `identity`; the bytes are passed on unchanged. A guest has no access to the log.
+- **What a guest can influence:** `User-Agent` (the agent name) and whether a result is reported as done or failed. The tool calls come from the provider. They show what was requested, not that it ran or what a program did afterwards. Host file dates are limited to the session time. A write that restores size and date is listed as "touched" because of its `ctime`.
+- **Limits:** Each kind of event has its own budget (for example 500 refused requests), so a flood of one kind cannot push out another. The number of missing events is recorded. Answers over 8 MB are passed on but marked as not read. A failure of the log never stops a session.
+- **Storage:** `<vault volume>/activity/<session>.jsonl`, mode 0600, opened only for each write so that the volume can be ejected. Secrets known to the proxy are replaced, others by patterns (best effort).
+- **Page:** `bin/ai-vault-ui.py` binds to `127.0.0.1`, which guests cannot reach, checks `Host` against DNS rebinding and needs a random key per run. The key is in the URL fragment and is moved to `sessionStorage`. A strict Content Security Policy allows only the page's own files, and logged text is inserted only as text. The server keeps running while the vault is unlocked, also when the page is in the background. It stops after 15 minutes with a locked vault and no page.
+- **Buttons:** `POST /api/action` also needs the page's own `Origin`. The body holds only the name of an action from a fixed list and, for some, a target that must be a known provider or an existing VM (`bin/ai_vault_actions.py`). One action runs at a time.
+- **Secrets, folders and confirmations** come from macOS windows (`osascript`), never from the page. Passphrases and keys go to `diskutil` and `ai-sandbox keys` through stdin, not as arguments, and are not in the output shown on the page. So code that got the page's key could still open windows, stop machines or start a throwaway one, but not read a secret or delete a machine or key without the user. The passphrase is in the memory of the local server and `osascript` while it is used.
+- **Create your vault** never replaces an existing bundle. **Set up again** replaces only `vault-base`, after a confirmation. A base VM whose first setup fails is removed, because it would look ready.
+- **Terminal commands** are written to a mode 0700 file in a private temporary folder and opened with `open`, so the app needs no permission to control Terminal. Folder and names are quoted.
 
 ## Experimental macOS project VMs
 
