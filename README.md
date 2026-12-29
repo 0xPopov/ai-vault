@@ -4,6 +4,12 @@
 
 Run AI coding agents (OpenCode, Claude Code, Codex, and others) in isolated, encrypted virtual machines on your **Apple Silicon Mac (macOS 26+)**—without exposing your home folder, SSH keys, local Mac services, or raw API keys.
 
+<p align="center">
+  <img src="docs/assets/vault-ui-demo.gif" alt="ai-vault dashboard walkthrough: Activity overview, live session timeline, blocked proxy requests, one-click Controls, and Light/Dark mode" width="860">
+  <br>
+  <sub>Local <code>vault-ui</code> dashboard running on <code>127.0.0.1</code> — try it anytime with <code>vault-ui --demo</code></sub>
+</p>
+
 ---
 
 ## Why Use ai-vault?
@@ -149,6 +155,27 @@ vault-ui --demo   # the same with sample data, works before you set anything up
 ```
 
 You can also open the **ai-vault** app with Spotlight or keep it in the Dock. `./install.sh` puts it in `~/Applications`.
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/assets/vault-ui-activity-dark.png">
+        <source media="(prefers-color-scheme: light)" srcset="docs/assets/vault-ui-activity-light.png">
+        <img alt="ai-vault Activity Overview" src="docs/assets/vault-ui-activity-dark.png">
+      </picture>
+      <br><sub><b>Activity</b> — live sessions, timeline, changed files &amp; alerts</sub>
+    </td>
+    <td align="center" width="50%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/assets/vault-ui-controls-dark.png">
+        <source media="(prefers-color-scheme: light)" srcset="docs/assets/vault-ui-controls-light.png">
+        <img alt="ai-vault Controls" src="docs/assets/vault-ui-controls-dark.png">
+      </picture>
+      <br><sub><b>Controls</b> — guided setup, Keychain keys, VMs &amp; launchers</sub>
+    </td>
+  </tr>
+</table>
 
 **Controls** has the setup steps and a button for each command: lock and unlock, stop or delete a machine, save or remove a key, start an agent. Agents open in a Terminal window, after you choose the project folder. Custom services (`--service`, `ai-keys set <service>`) and `--no-proxy` for Linux are only available in Terminal.
 
