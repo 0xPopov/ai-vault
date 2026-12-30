@@ -65,7 +65,19 @@ flowchart LR
 - **Lima 2.3+** and **upstream `rsync` 3.5.2+** (installed automatically by `./install.sh`; macOS's built-in `openrsync` is not used)
 - *(Optional)* **iTerm2** for automatic subtle background tinting and corner badges (`VAULT VM` / `EPHEMERAL`)
 
-### Step 1: Install
+### Install with the disk image
+
+Open `ai-vault.dmg`, drag **ai-vault** into Applications and open it there. It installs its tools with [Homebrew](https://brew.sh) in a Terminal window the first time. To update, replace the app with a newer one. Continue with Step 2.
+
+Check the download first, with `SHA256SUMS` from the same release in the same folder:
+
+```bash
+shasum -a 256 -c SHA256SUMS --ignore-missing
+```
+
+It has to say `OK`. This finds a damaged or swapped file. It does not prove who made it: somebody who can change the release can change the list too. The app is not yet signed with an Apple Developer ID or notarized, so macOS asks you to allow it under **System Settings > Privacy & Security**. `packaging/build.sh <version>` builds the same files from source.
+
+### Step 1: Install from Source
 ```bash
 git clone https://github.com/0xStorm1337/ai-vault.git
 cd ai-vault
