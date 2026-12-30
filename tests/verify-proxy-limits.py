@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """ai-proxy against a hostile guest: malformed requests, path tricks, memory and broken streams."""
 import http.server
+import importlib.machinery
+import importlib.util
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import subprocess
 import sys
 import threading
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 CAP = "ai_cap_test_token_0123456789abcdef"
@@ -118,7 +122,95 @@ try:
 finally:
     proxy.terminate()
     proxy.wait(timeout=5)
-    mock.shutdown()
+
+# An error after the thread has started must stay that error, and must free the connection only once.
+sys.dont_write_bytecode = True
+loader = importlib.machinery.SourceFileLoader("ai_proxy", str(ROOT / "bin/ai-proxy"))
+module = importlib.util.module_from_spec(importlib.util.spec_from_loader("ai_proxy", loader))
+sys.modules["ai_proxy"] = module
+loader.exec_module(module)
+server = module.ProxyServer(("127.0.0.1", 0), CAP, {}, {}, {}, [])
+start_thread = threading.Thread.start
+
+
+def interrupted_start(thread):
+    start_thread(thread)
+    thread.join()
+    raise SystemExit(0)
+
+
+def refused_start(thread):
+    raise RuntimeError("can't start new thread")
+
+
+for start, error in ((interrupted_start, SystemExit), (refused_start, RuntimeError)) * module.MAX_CONNECTIONS:
+    client, request = socket.socketpair()
+    client.close()
+    threading.Thread.start = start
+    try:
+        server.process_request(request, ("127.0.0.1", 1))
+        raise AssertionError("no error")
+    except (SystemExit, RuntimeError, ValueError) as exc:
+        assert type(exc) is error, repr(exc)
+    finally:
+        threading.Thread.start = start_thread
+        request.close()
+client, request = socket.socketpair()
+server.process_request(request, ("127.0.0.1", 1))  # all connections are free again
+client.settimeout(5)
+client.sendall(b"GET /_health HTTP/1.1\r\n\r\n")
+with client.makefile("rb") as answer:
+    assert b" 401 " in answer.read()
+client.close()
+# A client that is gone before accept() does not block the main thread.
+began = time.monotonic()
+server._handle_request_noblock()
+assert time.monotonic() - began < 5
+server.server_close()
+
+# SIGTERM in the middle of traffic always ends the proxy: it must not stay with the keys loaded.
+for attempt in range(12):
+    proxy = subprocess.Popen(
+        [sys.executable, str(ROOT / "bin/ai-proxy"), "--upstream-override",
+         f"anthropic=http://127.0.0.1:{mock.server_address[1]}"],
+        env={**os.environ, "USER": "", "AI_PROXY_CAP_TOKEN": CAP, "AI_PROXY_KEY_ANTHROPIC_API_KEY": "REAL"},
+        text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    port = json.loads(proxy.stdout.readline())["port"]
+    stop = threading.Event()
+    answered = []
+
+    def traffic(path):
+        while not stop.is_set():
+            try:
+                answered.append(status("Content-Length: 2\r\n", b"{}", path))
+            except (OSError, AssertionError):
+                pass  # refused or cut off: the proxy is stopping
+
+    # Not more than the listen queue holds. Refused requests are fast, so most of the time a thread starts.
+    clients = [threading.Thread(target=traffic, args=(path,), daemon=True)
+               for path in ("/anthropic/v1/messages", *["/nothing/here"] * 4)]
+    try:
+        for client in clients:
+            client.start()
+        deadline = time.monotonic() + 10
+        while not (len(answered) >= 20 and 200 in answered) and time.monotonic() < deadline:
+            time.sleep(0.001)
+        assert 200 in answered, answered
+        time.sleep(attempt * 0.0007)
+        for _ in range(1 + attempt % 2):  # the shell and --stop-with-pid can both send it
+            proxy.terminate()
+        try:
+            # A second SIGTERM can also hit Python while it is already exiting.
+            assert proxy.wait(timeout=5) in (0, -signal.SIGTERM), proxy.returncode
+        except subprocess.TimeoutExpired:
+            raise AssertionError(f"alive after SIGTERM during traffic, attempt {attempt}") from None
+        assert "Traceback" not in proxy.stderr.read()
+    finally:
+        stop.set()
+        proxy.kill()
+        for client in clients:
+            client.join(timeout=10)
+mock.shutdown()
 
 # A closed terminal window skips the cleanup of the session. The proxy must not outlive it with the keys.
 shell = subprocess.Popen(["/bin/sleep", "60"])

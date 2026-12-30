@@ -405,13 +405,26 @@ class ProxyServer(http.server.ThreadingHTTPServer):
         self.verbose = verbose
         self.activity = activity  # ai_vault_activity.Recorder or None
         self.ssl_context = ssl.create_default_context()
-        self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        self.stopping = False
+        self._open_lock = threading.Lock()
+        self._open = set()  # accepted connections, at most MAX_CONNECTIONS
         self._buffer_lock = threading.Lock()
         self._buffered = 0
         super().__init__(server_address, ProxyHandler)
+        # A client that is gone before accept() must not block the main thread, which also stops us.
+        self.socket.settimeout(1)
+
+    def service_actions(self) -> None:
+        """Called by serve_forever between connections: here nothing can swallow the exit."""
+        if self.stopping:
+            raise SystemExit(0)
 
     def process_request(self, request, client_address) -> None:
-        if not self._slots.acquire(blocking=False):
+        with self._open_lock:
+            full = len(self._open) >= MAX_CONNECTIONS
+            if not full:
+                self._open.add(request)
+        if full:
             if self.activity:
                 self.activity.blocked("too_many_connections")
             self.shutdown_request(request)
@@ -419,14 +432,18 @@ class ProxyServer(http.server.ThreadingHTTPServer):
         try:
             super().process_request(request, client_address)
         except BaseException:
-            self._slots.release()
+            self._close_slot(request)  # no effect if the thread did start and has ended
             raise
 
     def process_request_thread(self, request, client_address) -> None:
         try:
             super().process_request_thread(request, client_address)
         finally:
-            self._slots.release()
+            self._close_slot(request)
+
+    def _close_slot(self, request) -> None:
+        with self._open_lock:
+            self._open.discard(request)
 
     def reserve_buffer(self, size: int) -> bool:
         with self._buffer_lock:
@@ -998,7 +1015,8 @@ def main() -> int:
         sys.stdout.flush()
 
     def _shutdown(signum, _frame):
-        raise SystemExit(0)
+        # Only a flag: an exception could land anywhere, and a lock or a new thread could deadlock here.
+        server.stopping = True
 
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)

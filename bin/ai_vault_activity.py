@@ -133,7 +133,7 @@ def describe_tool(name, arguments):
         raw = arguments
         try:
             arguments = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             arguments = raw
     if isinstance(arguments, str):
         patched = re.findall(r"^\*\*\* (Add|Update|Delete) File: (.+)$", arguments, re.M)
@@ -253,8 +253,17 @@ class Recorder:
             self.event("result", n=number, ok=ok)
 
 
+# Calls of one answer that are still arriving in pieces. MAX_PENDING_CALLS is for the whole session.
 MAX_CALL_BUFFER_BYTES = 1024 * 1024
-MAX_PENDING_CALLS = 64
+MAX_STREAM_CALLS = 64
+
+
+def text_size(value):
+    """Bytes of a value from an answer. JSON can hold half characters, which plain UTF-8 refuses."""
+    if value is None:
+        return 0
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    return len(text.encode("utf-8", "surrogatepass"))
 
 
 class Exchange:
@@ -269,8 +278,8 @@ class Exchange:
         self.status = None
         self.tokens = {}
         self.unread = False
-        self._calls = {}  # calls that arrive in pieces
-        self._call_bytes = 0
+        self._calls = {}  # calls that arrive in pieces: [id, name, pieces, input, bytes]
+        self._call_bytes = 0  # held in _calls now, not in the whole answer
         self._buffer = bytearray()
         self._searched = 0
         self._skip_line = False
@@ -321,9 +330,11 @@ class Exchange:
                 self._text(chunk)
                 return
             while chunk and not self.unread:
-                text = self._decoder.decompress(chunk, 1024 * 1024)
-                self._text(text)
-                chunk = self._decoder.unconsumed_tail
+                if self._decoder.eof:
+                    # Another gzip member. Anything else is an error here, so it is never collected.
+                    self._decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                self._text(self._decoder.decompress(chunk, 1024 * 1024))
+                chunk = self._decoder.unused_data if self._decoder.eof else self._decoder.unconsumed_tail
         except Exception:
             self.unread = True
 
@@ -364,17 +375,22 @@ class Exchange:
         if name:
             self.recorder.call(call_id, name, arguments, self.agent)
 
-    def _append_call_piece(self, entry, piece):
-        piece_str = str(piece)
-        if not piece_str:
-            return
-        if self._call_bytes + len(piece_str) > MAX_CALL_BUFFER_BYTES:
-            self.unread = True
-            self._calls.clear()
-            self._call_bytes = 0
-            return
-        self._call_bytes += len(piece_str)
-        entry[2].append(piece_str)
+    def _hold(self, entry, *added):
+        """Count what was just added to a buffered call. Too much: record what is there and stop."""
+        size = sum(map(text_size, added))
+        entry[4] += size
+        self._call_bytes += size
+        if self._call_bytes > MAX_CALL_BUFFER_BYTES:
+            self._stop_calls()
+
+    def _stop_calls(self):
+        """Over a limit. Dropping the calls instead would let an agent hide them behind a flood."""
+        self._flush_calls()
+        self.unread = True
+
+    def _flush_calls(self):
+        for key in list(self._calls):
+            self._complete(key)
 
     def _usage(self, usage):
         if not isinstance(usage, dict):
@@ -408,16 +424,21 @@ class Exchange:
         elif kind == "content_block_start":
             block = item.get("content_block") or {}
             if block.get("type") in ("tool_use", "server_tool_use"):
-                if len(self._calls) >= MAX_PENDING_CALLS and item.get("index") not in self._calls:
-                    self.unread = True
-                    self._calls.clear()
-                    self._call_bytes = 0
+                index = item.get("index")
+                self._complete(index)  # an index that is used again: record the call it held
+                if len(self._calls) >= MAX_STREAM_CALLS:
+                    self._stop_calls()
                     return
-                self._calls[item.get("index")] = [block.get("id"), block.get("name"), [], block.get("input")]
+                entry = self._calls[index] = [block.get("id"), block.get("name"), [], block.get("input"), 0]
+                self._hold(entry, *entry[:2], entry[3])
         elif kind == "content_block_delta":
             delta = item.get("delta") or {}
             if delta.get("type") == "input_json_delta" and item.get("index") in self._calls:
-                self._append_call_piece(self._calls[item["index"]], delta.get("partial_json", ""))
+                entry = self._calls[item["index"]]
+                piece = str(delta.get("partial_json", ""))
+                if piece:
+                    entry[2].append(piece)
+                    self._hold(entry, piece)
         elif kind == "content_block_stop":
             self._complete(item.get("index"))
         elif kind == "message_delta":
@@ -451,15 +472,17 @@ class Exchange:
                 for call in (choice.get("delta") or {}).get("tool_calls") or []:
                     function = call.get("function") or {}
                     call_key = ("chat", choice.get("index"), call.get("index"))
-                    if call_key not in self._calls and len(self._calls) >= MAX_PENDING_CALLS:
-                        self.unread = True
-                        self._calls.clear()
-                        self._call_bytes = 0
+                    if call_key not in self._calls and len(self._calls) >= MAX_STREAM_CALLS:
+                        self._stop_calls()
                         return
-                    entry = self._calls.setdefault(call_key, [None, None, [], None])
-                    entry[0] = entry[0] or call.get("id")
-                    entry[1] = entry[1] or function.get("name")
-                    self._append_call_piece(entry, function.get("arguments") or "")
+                    entry = self._calls.setdefault(call_key, [None, None, [], None, 0])
+                    added = [str(function["arguments"])] if function.get("arguments") else []
+                    entry[2].extend(added)
+                    for place, value in enumerate((call.get("id"), function.get("name"))):
+                        if value and not entry[place]:
+                            entry[place] = value
+                            added.append(value)
+                    self._hold(entry, *added)
         # Gemini
         elif isinstance(item.get("candidates"), list) or "usageMetadata" in item:
             self.model = item.get("modelVersion") or self.model
@@ -478,9 +501,11 @@ class Exchange:
         elif kind in ("local_shell_call", "shell_call", "web_search_call"):
             self._call(item.get("call_id"), kind, item.get("action"))
 
+    @quiet  # one strange call must not keep the others out of the log
     def _complete(self, key):
         entry = self._calls.pop(key, None)
         if entry:
+            self._call_bytes -= entry[4]
             text = "".join(entry[2])
             self._call(entry[0], entry[1], text if text.strip() else entry[3])
 
@@ -491,8 +516,7 @@ class Exchange:
         self._finished = True
         if not self._stream and self._buffer:
             self._document(bytes(self._buffer))
-        for key in list(self._calls):
-            self._complete(key)
+        self._flush_calls()
         self.recorder.event(
             "model", provider=self.provider, model=self.recorder.text(self.model, 80) if self.model else None,
             agent=self.agent, status=self.status, ms=int((time.time() - self.started) * 1000),
