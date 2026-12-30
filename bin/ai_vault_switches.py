@@ -3,7 +3,7 @@ import json
 import os
 
 PATH = os.environ.get("AI_VAULT_SETTINGS") or os.path.expanduser("~/.config/ai-vault/settings.json")
-NAMES = ("network_isolation", "live_mount_guard")
+NAMES = ("network_isolation", "live_mount_guard", "live_switching")
 
 
 def load():

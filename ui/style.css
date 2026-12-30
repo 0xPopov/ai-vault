@@ -216,3 +216,5 @@ section > .card + .card { margin-top: 12px; }
 .switch[aria-checked=true] .knob { left: 20px; }
 .switch:disabled { opacity: .5; cursor: default; }
 .checking { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+.gap .words { flex: 1; }
+.gap .words span, .gap .words p { overflow-wrap: anywhere; }

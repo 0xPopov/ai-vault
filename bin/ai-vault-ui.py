@@ -222,6 +222,9 @@ class Machines:
                 # With web access now, or cut off from it since the switch was turned on.
                 "gated": [one["name"] for one in blocked if one["gated"] and (not on or one["since"] < changed)]
                          if network else [],
+                # Started without a seal: these need one more start before they can switch while they run.
+                "later": [one["name"] for one in found if one["isolated"] is False]
+                         if network and switches["live_switching"] else [],
                 "unknown": unknown}
         waiting = any(one["different"] or one["starting"] for one in result.values())
         self._keep = WAITING_CACHE_SECONDS if waiting else VM_CACHE_SECONDS

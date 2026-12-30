@@ -668,6 +668,9 @@ const PROTECTIONS = [
     cost: "git push -u, git config and installing hooks also end the session" },
 ];
 
+const toggle = (name, title, active, partial) => el("button", { type: "button", class: `switch ${partial ? "partial" : ""}`, role: "switch", "aria-checked": String(active),
+  "aria-label": title, "data-focus": name, disabled: busy() || state.demo, onclick: () => act("protect", `${name}:${active ? "off" : "on"}`) }, el("span", { class: "knob" }));
+
 function drawProtection() {
   const main = $("main"), on = state.setup.protection, focused = document.activeElement && document.activeElement.getAttribute("data-focus"), had = main.contains(document.activeElement);
   const failed = refused || (state.job && ["protect", "stop", "stop-tmp"].includes(state.job.action) && state.job.state !== "done");
@@ -679,18 +682,21 @@ function drawProtection() {
     on ? "" : el("div", { class: "note", role: "alert" }, icon("warning", "warning"), el("div", {}, "The saved switches cannot be read, so no session can start. Set a switch to repair this.")),
     el("section", {}, PROTECTIONS.map(({ name, title, text }) => {
       const active = Boolean(on && on[name]);
-      const { different, starting, gated, unknown } = (state.mismatches || {})[name] || { different: [], starting: [], gated: [], unknown: state.demo || !on ? [] : ["The check"] };
+      const { different, starting, gated, unknown, later = [] } = (state.mismatches || {})[name] || { different: [], starting: [], gated: [], unknown: state.demo || !on ? [] : ["The check"] };
       const partial = different.length + unknown.length > 0; // the switch and what runs do not match, or nobody knows
       return el("div", { class: "card" }, el("div", { class: "switch-row" },
         el("div", { class: "words" }, el("h3", {}, title), el("p", { class: "quiet" }, text)),
         el("span", { class: partial ? "pill warn" : "quiet" }, `${active ? "On" : "Off"}${different.length ? active ? ", not active everywhere" : ", still blocked" : partial ? ", not checked" : ""}`),
-        el("button", { type: "button", class: `switch ${partial ? "partial" : ""}`, role: "switch", "aria-checked": String(active), "aria-label": title, "data-focus": name,
-          disabled: busy() || state.demo, onclick: () => act("protect", `${name}:${active ? "off" : "on"}`) }, el("span", { class: "knob" }))),
+        toggle(name, title, active, partial)),
         unknown.length ? el("p", { class: "gap" }, icon("warning", "warning"), el("span", {}, `${unknown.join(" and ")} did not answer, so machines that already run could not be checked.`)) : null,
         different.map((vm) => el("div", { class: "gap" }, icon("warning", "warning"),
-          el("span", {}, el("b", { class: "mono" }, vm.name), vm.folder ? [" (", el("span", { class: "mono" }, vm.folder), ")"] : "", active ? " still runs without this protection" : " stays blocked until it stops", active ? ". Stopping it ends the agents in it." : ". It cannot be opened while it runs. Stop it, then start the agent again."),
+          el("span", {}, el("b", { class: "mono" }, vm.name), vm.folder ? [" (", el("span", { class: "mono" }, vm.folder), ")"] : "", active ? later.includes(vm.name) ? " was started before live switching was on. It needs one last restart" : " still runs without this protection" : " stays blocked until it stops", active ? ". Stopping it ends the agents in it." : ". It cannot be opened while it runs. Stop it, then start the agent again."),
           button("Stop it now", vm.action, vm.name, { danger: true, about: vm.name }))),
         gated.length ? el("div", { class: "gap quiet" }, icon("info"), el("span", {}, `${gated.join(", ")} ${active ? "no longer has" : "now has"} web access. The agent keeps running.`)) : null,
+        name !== "network_isolation" ? null : el("div", { class: "gap" }, el("div", { class: "words" }, el("b", {}, "Switch without a restart"),
+          el("p", { class: "quiet" }, "New machines can always be switched while agents work. While network isolation is off they have web access only: no Git over SSH, ping or local network."),
+          !active && later.length ? el("p", { class: "quiet" }, `Works in ${later.join(", ")} after its next start.`) : null),
+          toggle("live_switching", "Switch without a restart", Boolean(on && on.live_switching))),
         starting.length ? el("p", { class: "gap quiet" }, el("span", { class: "dot running" }), `${starting.join(", ")} is starting. The agent starts after the protection is active.`) : null);
     })),
     el("section", {}, el("h2", {}, "What each position does"), el("div", { class: "card scroll" }, el("table", {},

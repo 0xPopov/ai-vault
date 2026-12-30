@@ -34,7 +34,8 @@ SECURITY = "/usr/bin/security"
 MIN_PASSPHRASE = 12
 
 # The launcher (_ai_vault_protection) reads the same file when a session starts.
-PROTECTIONS = {"network_isolation": "network isolation", "live_mount_guard": "the live-mount guard"}
+PROTECTIONS = {"network_isolation": "network isolation", "live_mount_guard": "the live-mount guard",
+               "live_switching": "switching without a restart"}
 MAX_LINES = 200
 KEY_CACHE_SECONDS = 15
 BASES = ("vault-base", "vault-base-macos")
@@ -456,7 +457,8 @@ class Actions:
         label = PROTECTIONS[name]
         if value == "off":  # the page alone must not be able to weaken the protection
             effect = {"network_isolation": "Agents that run now get web access at once, and can send out what they have read.",
-                      "live_mount_guard": "Sessions that run now lose it at once."}[name]
+                      "live_mount_guard": "Sessions that run now lose it at once.",
+                      "live_switching": "A machine that starts while network isolation is off then needs a restart to be isolated."}[name]
             self._ask(CONFIRM, f"Turn off {label}? {effect}", "Turn off")
         try:
             write_protection(name, value == "on")

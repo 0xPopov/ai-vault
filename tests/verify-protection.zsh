@@ -1,6 +1,7 @@
 #!/bin/zsh
 # vault and ai-tmp with both switches, a fake Lima and a fake Apple container.
 set -eu
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY no_proxy NO_PROXY
 source "${0:A:h:h}/shell/ai-sandbox.zsh"
 _iterm_set_profile() { :; }
 tmp=$(mktemp -d)
@@ -69,6 +70,20 @@ if NETWORKS='[{"vzNAT":true}]' run true; then fail 'second network accepted'; fi
 ! grep -q '^start' "$T/calls" || fail 'started with a second network'
 print 'PASS: isolated start, running open VM refused, other networks refused'
 
+# Live switching: sealed from the start, also while isolation is off. An open VM is not refused for it.
+print '{"live_switching": true}' > "$AI_VAULT_SETTINGS"; reset
+run sh -c 'curl -sm 5 http://127.0.0.2:9/' || fail 'live switching'
+grep -qx offline "$T/calls" || fail 'the VM is not sealed'
+grep -q '^ai-vault allows only public' "$T/out" || fail 'the gate is not open while isolation is off'
+print '{"live_switching": true, "network_isolation": true}' > "$AI_VAULT_SETTINGS"
+run sh -c 'curl -sm 5 http://127.0.0.2:9/' || fail 'sealed VM refused after switching on'
+grep -q '^Network isolation is on' "$T/out" || fail 'the gate did not close'
+! grep -q '^stop' "$T/calls" || fail 'the VM was restarted'
+switch false false; reset; run true
+print '{"live_switching": true}' > "$AI_VAULT_SETTINGS"
+run true || fail 'running open VM refused although isolation is off'
+print 'PASS: live switching works in a VM that was started with isolation off'
+
 print '{' > "$AI_VAULT_SETTINGS"; reset
 if run true || ai-tmp --no-proxy shell > "$T/out" 2>&1; then fail 'damaged switches ignored'; fi
 [[ ! -s "$T/calls" ]] || fail 'something started'
@@ -135,7 +150,7 @@ echo "open: \$(gate)"; echo "page: \$(python3 "$tmp/look")"; touch .git/hooks/po
 flip true; echo "closed again: \$(gate)"
 echo "page after: \$(python3 "$tmp/look")"
 SH
-unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY no_proxy NO_PROXY
+
 run sh "$tmp/flip" || fail 'switching during a session'
 grep -q '^closed: Network isolation is on' "$T/out" && grep -q '^open: ai-vault allows only public' "$T/out" &&
   grep -q '^closed again: Network isolation is on' "$T/out" || fail 'the gate does not follow the switch'

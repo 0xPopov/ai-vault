@@ -136,9 +136,9 @@ with tempfile.TemporaryDirectory() as folder:
     buttons = actions.Actions("/none", "/none", "/none", lambda: [])
     asked = []
     buttons._ask = lambda *words: asked.append(words)
-    assert actions.read_protection() == {"network_isolation": False, "live_mount_guard": False}
+    assert actions.read_protection() == {"network_isolation": False, "live_mount_guard": False, "live_switching": False}
     buttons._protect("network_isolation:on")
-    assert actions.read_protection() == {"network_isolation": True, "live_mount_guard": False} and not asked
+    assert actions.read_protection() == {"network_isolation": True, "live_mount_guard": False, "live_switching": False} and not asked
     assert path.stat().st_mode & 0o777 == 0o600
 
     def cancel(*words):

@@ -191,7 +191,7 @@ _ai_vault_is_offline() {
   [[ -f "$record" ]] && now=$(_ai_vault_host_process "$1") && [[ "$(<"$record")" == "$now" ]]
 }
 
-# $1 VM, $2 whether network isolation is on, $3 the VM configuration
+# $1 VM, $2 whether to seal its network, $3 the VM configuration
 _ai_vault_start_vm() {
   local vm="$1" record="$AI_VAULT_LIMA/$1/ai-vault-offline" now
   if (( ! $2 )); then
@@ -744,9 +744,12 @@ EOF
     echo "VM '$vm_name' is broken: it no longer answers. Press Repair next to it in the ai-vault app, or run: vault-repair $vm_name" >&2
     return 1
   fi
-  local workspace config isolate guard REPLY
+  local workspace config isolate seal guard REPLY
   _ai_vault_protection network_isolation || return 1
   isolate="$REPLY"
+  # A sealed VM can be isolated later without a restart. While isolation is off, its web gate is open.
+  _ai_vault_protection live_switching || return 1
+  seal=$(( isolate || REPLY ))
   _ai_vault_protection live_mount_guard || return 1
   guard=$(( REPLY && ! copy_mode ))
   config=$(LIMA_HOME="$AI_VAULT_LIMA" limactl list --json "$vm_name") || return 1
@@ -792,8 +795,8 @@ EOF
       LIMA_HOME="$AI_VAULT_LIMA" limactl edit "$vm_name" --mount-only "${target_dir}:w" --start=false >/dev/null || return 1
     fi
     echo "Starting VM '$vm_name'..."
-    _ai_vault_session_state "$vm_name" "starting-$isolate-$guard"
-    _ai_vault_start_vm "$vm_name" "$isolate" "$config" || { _ai_vault_session_state "$vm_name" ""; return 1; }
+    _ai_vault_session_state "$vm_name" "starting-$seal-$guard"
+    _ai_vault_start_vm "$vm_name" "$seal" "$config" || { _ai_vault_session_state "$vm_name" ""; return 1; }
     (( guard )) || _ai_vault_session_state "$vm_name" ""
   fi
 
@@ -893,7 +896,7 @@ EOF
   guest_env_args+=("${gate_env[@]}")
   local guard_pid="" guard_dir=""
   _ai_vault_session_state "$vm_name" "open${gate_pid:+ gate}"
-  (( ! guard )) || _ai_vault_session_state "$vm_name" "starting-$isolate-$guard"
+  (( ! guard )) || _ai_vault_session_state "$vm_name" "starting-$seal-$guard"
   if (( ! copy_mode )); then  # also while its switch is off: it can be turned on during the session
     # --force: a normal stop asks the guest, which is what we no longer trust at that moment.
     if ! guard_dir="$(mktemp -d "${TMPDIR:-/tmp}/ai-guard.XXXXXX")" || ! _ai_vault_guard_start "$target_dir" "$git_fp_before" "$guard_dir" \
@@ -1269,6 +1272,8 @@ EOF
   local -a net_args=()
   _ai_vault_protection network_isolation || return 1
   isolate="$REPLY"
+  _ai_vault_protection live_switching || return 1
+  (( ! REPLY )) || isolate=1  # sealed, with a web gate that is open while network isolation is off
   _ai_vault_protection live_mount_guard || return 1
   guard=$(( REPLY && live_mount ))
 
