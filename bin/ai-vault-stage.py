@@ -4,8 +4,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import secrets
+import subprocess
 import tempfile
 import sys
 import unicodedata
@@ -16,41 +18,124 @@ def normalize_name(name):
                    if unicodedata.category(c) != 'Cf').rstrip(' .')
 
 
+def shown(path):
+    """Guest-chosen names reach the host terminal through errors: escape everything but plain ASCII."""
+    return ascii(str(path))
+
+
 def check_symlink_target(root, parent_path, path):
     content = os.readlink(path)
     for component in Path(content).parts:
         if normalize_name(component) == '.git':
-            raise ValueError('Git metadata symlink target: ' + str(path.relative_to(root)))
+            raise ValueError('Git metadata symlink target: ' + shown(path.relative_to(root)))
     resolved = os.path.normpath(os.path.join(str(parent_path), content)) if not os.path.isabs(content) else os.path.normpath(content)
     if os.path.dirname(resolved) == str(root) and normalize_name(os.path.basename(resolved)) == '.vaultignore':
-        raise ValueError('Control file symlink target: ' + str(path.relative_to(root)))
+        raise ValueError('Control file symlink target: ' + shown(path.relative_to(root)))
     return content
 
 
-def check_copy_stage(stage_arg):
-    root = Path(stage_arg).resolve()
-    if not root.is_dir() or root.is_symlink():
-        raise ValueError('Invalid copy staging directory')
-    for parent, dirs, files in os.walk(root, followlinks=False):
-        parent_path = Path(parent)
-        kept_dirs = []
-        for name in sorted(dirs):
-            if name.lower() == '.git':
+def fold_pattern(pattern):
+    """Rewrite an rsync pattern so its ASCII letters match in either case."""
+    wild = any(c in pattern for c in '*?[')
+    folded, i = '', 0
+    while i < len(pattern):
+        c = pattern[i]
+        if c == '[':
+            # Widen simple sets; keep the rest as written after a negated, escaped or POSIX one.
+            simple = re.compile(r'\[([^]\[\\!^\x80-\U0010ffff-](?:[^]\[\\\x80-\U0010ffff]*[^]\[\\\x80-\U0010ffff-])?)\]').match(pattern, i)
+            if not simple:
+                return folded + pattern[i:]
+            folded += '[' + simple[1] + simple[1].swapcase() + ']'
+            i = simple.end()
+            continue
+        if c == '\\':
+            # rsync reads a backslash literally unless the pattern has a wildcard.
+            if wild and i + 1 < len(pattern):
+                i += 1
+                c = pattern[i]
+            if not (c.isascii() and c.isalpha()):
+                folded += '\\' + c
+                i += 1
                 continue
-            normalized = normalize_name(name)
-            if normalized == '.git' or (parent_path == root and normalized == '.vaultignore'):
-                raise ValueError('Git metadata or guest control file is forbidden in a copy stage')
-            kept_dirs.append(name)
-        dirs[:] = kept_dirs
-        for name in sorted(dirs + files):
-            if name.lower() == '.git' or (parent_path == root and name.lower() == '.vaultignore'):
-                continue
-            normalized = normalize_name(name)
-            if normalized == '.git' or (parent_path == root and normalized == '.vaultignore'):
-                raise ValueError('Git metadata or guest control file is forbidden in a copy stage')
-            path = parent_path / name
-            if stat.S_ISLNK(path.lstat().st_mode):
-                check_symlink_target(root, parent_path, path)
+        folded += '[' + c.lower() + c.upper() + ']' if c.isascii() and c.isalpha() else c
+        i += 1
+    return folded
+
+
+def ignore_patterns(path):
+    """Validate .vaultignore and return any-case versions of its patterns.
+
+    macOS file systems usually ignore case: PRIVATE.TXT from the guest is private.txt on the host.
+    """
+    patterns = []
+    for line in re.split('[\n\r]', os.fsdecode(Path(path).read_bytes())):
+        if line.strip() == '!' or line.strip().startswith(('+ ', '- ')):
+            raise ValueError('.vaultignore accepts exclusion patterns only; filter-control syntax is forbidden')
+        if line and line[0] not in '#;' and fold_pattern(line) != line:
+            patterns.append(fold_pattern(line))
+    return patterns
+
+
+def list_transfer(command, source):
+    """Ask rsync which paths below source the command would send; nothing is written."""
+    with tempfile.TemporaryDirectory() as empty:
+        result = subprocess.run(
+            [command[0], '-n', *command[1:-2], '--no-c', '--out-format=n:%n', source, empty + '/'],
+            stdout=subprocess.PIPE, env={**os.environ, 'LC_ALL': 'C'})
+    if result.returncode:
+        raise ValueError('Could not list the files to transfer')
+    names = set()
+    for line in result.stdout.split(b'\n'):
+        if line.startswith(b'n:'):
+            # rsync writes unusual bytes, line feeds included, as \#ooo.
+            name = re.sub(rb'\\#([0-7]{3})', lambda m: bytes([int(m[1], 8)]), line[2:])
+            names.add(os.fsdecode(name).rstrip('/'))
+    return names - {'', '.'}
+
+
+def skipped_patterns(command):
+    """Anchored exclusions for host links and special files that the options in command leave behind."""
+    everything = [a for a in command if a not in ('--safe-links', '--no-specials', '--no-devices')]
+    skipped = list_transfer(everything, command[-2]) - list_transfer(command, command[-2])
+    return ['/' + (re.sub(r'([\\*?[])', r'\\\1', name) if re.search(r'[*?[]', name) else name)
+            for name in sorted(skipped)]
+
+
+def check_copy(command):
+    """Refuse a return transfer (rsync, options, stage, target) that could reach protected host files."""
+    root, target = Path(command[-2]).resolve(), Path(command[-1]).resolve()
+    if not root.is_dir() or not target.is_dir():
+        raise ValueError('Invalid copy staging or target directory')
+    # Only what rsync would apply matters: excluded entries never leave the stage.
+    host_names, collisions = {'': ['']}, []
+    listings = {}
+    for name in sorted(list_transfer(command, command[-2])):
+        path = root / name
+        parent, base = os.path.split(name)
+        normalized = normalize_name(base)
+        if normalized == '.git' or (not parent and normalized == '.vaultignore'):
+            raise ValueError('Git metadata or guest control file is forbidden in a copy stage: ' + shown(name))
+        if path.is_symlink():
+            check_symlink_target(root, path.parent, path)
+        # Find the host entries this name can land on when the file system ignores case.
+        matches = []
+        for host_parent in host_names.get(parent, []):
+            if host_parent not in listings:
+                folder = target / host_parent
+                listings[host_parent] = {}
+                if folder.is_dir() and (not host_parent or not folder.is_symlink()):
+                    for entry in os.listdir(folder):
+                        listings[host_parent].setdefault(normalize_name(entry), []).append(entry)
+            similar = listings[host_parent].get(normalized, [])
+            matches += [os.path.join(host_parent, entry)
+                        for entry in ([base] if base in similar else similar)]
+        host_names[name] = matches
+        collisions += [(name, match) for match in matches if match != name]
+    if collisions:
+        allowed = list_transfer(command, command[-1])
+        for name, match in collisions:
+            if match not in allowed:
+                raise ValueError('Staged ' + shown(name) + ' would replace the excluded host path ' + shown(match))
 
 
 def fingerprint(root):
@@ -60,7 +145,8 @@ def fingerprint(root):
         for name in sorted(dirs + files):
             normalized = normalize_name(name)
             if normalized == '.git' or (parent_path == root and normalized == '.vaultignore'):
-                raise ValueError('Git metadata or guest control file is forbidden in a snapshot')
+                raise ValueError('Git metadata or guest control file is forbidden in a snapshot: '
+                                 + shown((parent_path / name).relative_to(root)))
             path = parent_path / name
             mode = path.lstat().st_mode
             if stat.S_ISLNK(mode):
@@ -74,9 +160,24 @@ def fingerprint(root):
             elif stat.S_ISDIR(mode):
                 content = None
             else:
-                raise ValueError('Unsupported staged file: ' + str(path.relative_to(root)))
+                raise ValueError('Unsupported staged file: ' + shown(path.relative_to(root)))
             entries.append((str(path.relative_to(root)), mode, content))
     return hashlib.sha256(json.dumps(sorted(entries)).encode()).hexdigest()
+
+
+def escape_line(line):
+    r"""Write what a terminal could act on as rsync does, \#ooo per byte.
+
+    rsync itself leaves C1 controls such as U+009B alone in some versions and locales.
+    """
+    return ''.join(c if c == '\t' or c.isprintable() else
+                   ''.join('\\#%03o' % byte for byte in c.encode('utf-8', 'surrogateescape'))
+                   for c in line.decode('utf-8', 'surrogateescape')).encode()
+
+
+def write_patterns(patterns):
+    """NUL-terminated for the shell: file names may hold line feeds."""
+    sys.stdout.buffer.write(b''.join(os.fsencode(p) + b'\0' for p in patterns))
 
 
 def main():
@@ -91,8 +192,21 @@ def main():
             if os.path.exists(temporary):
                 os.unlink(temporary)
         return
-    if len(sys.argv) == 3 and sys.argv[1] == 'check-copy':
-        check_copy_stage(sys.argv[2])
+    if sys.argv[1:] == ['escape']:
+        for line in sys.stdin.buffer:
+            sys.stdout.buffer.write(escape_line(line.rstrip(b'\n')) + b'\n')
+        return
+    if len(sys.argv) == 3 and sys.argv[1] == 'ignore-patterns':
+        write_patterns(ignore_patterns(sys.argv[2]))
+        return
+    # The rest of these command lines is a complete rsync command: rsync OPTION... SOURCE/ TARGET/
+    if len(sys.argv) >= 5 and sys.argv[1] == 'skipped':
+        write_patterns(skipped_patterns(sys.argv[2:]))
+        return
+    if len(sys.argv) >= 5 and sys.argv[1] in ('check-copy', 'apply-copy'):
+        check_copy(sys.argv[2:])
+        if sys.argv[1] == 'apply-copy':
+            os.execvp(sys.argv[2], sys.argv[2:])
         return
     action, stage_arg, target_arg, *extra = sys.argv[1:]
     stage, target = Path(stage_arg).resolve(), Path(target_arg).resolve()

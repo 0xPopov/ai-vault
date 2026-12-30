@@ -131,6 +131,35 @@ command unlink "$tmp/guest/metadata-link"
 ln -s .vaultignore "$tmp/guest/control-link"
 if vault-pull --name test-vm "$tmp/stage4b"; then exit 1; fi
 command unlink "$tmp/guest/control-link"
+# A refused guest name is shown without raw terminal codes.
+ln -s .git/hooks "$tmp/guest/"$'x\033]0;hijack\007'
+if vault-pull --name test-vm "$tmp/stage4c" 2> "$tmp/error"; then exit 1; fi
+grep -q 'symlink target: .*hijack' "$tmp/error" && ! grep -q $'\033' "$tmp/error"
+command unlink "$tmp/guest/"$'x\033]0;hijack\007'
+# The Kelvin sign is a k on APFS: this name would replace the excluded .vault-token.
+print host-secret > .vault-token
+print guest > "$tmp/guest/"$'.vault-to\u212aen'
+# The preview is safe to show, also with an rsync build that prints bytes from 0x80 up as they are.
+export REAL_RSYNC="$AI_VAULT_RSYNC"
+cat > "$tmp/raw-rsync" <<'PY'
+#!/usr/bin/env python3
+import os, re, subprocess, sys
+result = subprocess.run([os.environ['REAL_RSYNC'], *sys.argv[1:]], stdout=subprocess.PIPE)
+sys.stdout.buffer.write(re.sub(rb'\\#([23][0-7]{2})', lambda m: bytes([int(m[1], 8)]), result.stdout))
+sys.exit(result.returncode)
+PY
+chmod +x "$tmp/raw-rsync"
+print guest > "$tmp/guest/"$'c1\u009b31m'
+AI_VAULT_RSYNC="$tmp/raw-rsync" vault-pull --name test-vm "$tmp/stage4d" > "$tmp/shown" 2>&1
+for file in "$tmp/shown" "$tmp/stage4d/preview.txt"; do
+  grep -qF 'c1\#302\#23331m' "$file" && ! LC_ALL=C grep -q $'\233' "$file" || { print -u2 'FAIL: raw terminal codes in the preview'; exit 1; }
+done
+command unlink "$tmp/guest/"$'c1\u009b31m'
+if vault-pull --apply "$tmp/stage4d" 2> "$tmp/error"; then exit 1; fi
+grep -q 'would replace the excluded host path' "$tmp/error"
+[[ "$(cat .vault-token)" == host-secret ]]
+names=(*(ND)); (( ! ${names[(Ie)$'.vault-to\u212aen']} ))
+command unlink "$tmp/guest/"$'.vault-to\u212aen'
 mv "$tmp/guest/file" "$tmp/guest/File"
 vault-pull --name test-vm "$tmp/stage5"
 vault-pull --apply --delete "$tmp/stage5"

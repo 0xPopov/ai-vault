@@ -20,6 +20,12 @@ _ai_vault_rsync() {
   "$AI_VAULT_RSYNC" "$@"
 }
 
+# For output that is shown or kept: file names can come from the guest and must not control the terminal.
+_ai_vault_rsync_report() {
+  setopt localoptions pipefail
+  _ai_vault_rsync "$@" | python3 -I "$AI_VAULT_HOME/bin/ai-vault-stage.py" escape
+}
+
 # Hardware-aware VM resource defaults (override via env vars if desired)
 _ai_vault_detect_sizing() {
   local ram_gb
@@ -301,15 +307,13 @@ _ai_vault_transfer_filters() {
   reply=(--exclude-from="$AI_VAULT_HOME/config/copy-excludes")
   [[ ! -L "$1/.vaultignore" ]] || { echo "Refusing symlink .vaultignore." >&2; return 1; }
   if [[ -f "$1/.vaultignore" ]]; then
-    python3 -I - "$1/.vaultignore" <<'PYIGNORE' || return 1
-from pathlib import Path
-import sys
-for line in Path(sys.argv[1]).read_text().splitlines():
-    line = line.strip()
-    if line == '!' or line.startswith(('+ ', '- ')):
-        sys.exit('.vaultignore accepts exclusion patterns only; filter-control syntax is forbidden')
-PYIGNORE
+    local folded pattern
+    folded=$(python3 -I "$AI_VAULT_HOME/bin/ai-vault-stage.py" ignore-patterns "$1/.vaultignore") || return 1
+    # The file as written, plus versions that match in any letter case like the default rules.
     reply+=(--filter="merge,- $1/.vaultignore")
+    for pattern in "${(@0)${folded%$'\0'}}"; do
+      [[ -z "$pattern" ]] || reply+=(--filter="- $pattern")
+    done
   fi
 }
 
@@ -322,7 +326,7 @@ vault-copy-excludes() {
   _ai_vault_transfer_filters "$source_dir" || return 1
   empty=$(mktemp -d) || return 1
   {
-    report=$(_ai_vault_rsync -nr --debug=FILTER2 "${reply[@]}" "$source_dir/" "$empty/") || return 1
+    report=$(_ai_vault_rsync_report -nr --debug=FILTER2 "${reply[@]}" "$source_dir/" "$empty/") || return 1
     if [[ "${1:-}" == --count ]]; then
       print -r -- "$report" | awk '/hiding (file|directory)/ {n++} END {printf "Excluded entries: %d (directories count once). Inspect with vault-copy-excludes.\n", n}'
     else
@@ -336,7 +340,7 @@ vault-copy-excludes() {
 # Compare contents/modes/links, ignoring timestamp-only bookkeeping changes.
 _ai_vault_content_delta() {
   setopt localoptions pipefail
-  _ai_vault_rsync -rlpcni --info=nonreg0 --out-format="%i %n%L" "$@" | awk '
+  _ai_vault_rsync_report -rlpcni --info=nonreg0 --out-format="%i %n%L" "$@" | awk '
     /^cannot delete non-empty directory:/ { next }
     /^\*deleting .*\/$/ { next }
     substr($0,1,1) != "." || substr($0,3,2) != ".." || substr($0,6,6) !~ /^\.*$/ { print }
@@ -798,6 +802,8 @@ vault-pull() {
     local -a delete_args=()
     (( ! delete_files )) || delete_args=(--delete)
     if _ai_vault_check_host_base "$target_dir" "$copy_state/.copy-baseline"; then
+      python3 -I "$AI_VAULT_HOME/bin/ai-vault-stage.py" check-copy "${AI_VAULT_RSYNC:-$("$AI_VAULT_HOME/bin/ai-sandbox" rsync-path)}" \
+        -ac "${copy_filters[@]}" "${dest_dir:A}/files/" "$target_dir/" || return 1
       _ai_vault_rsync -ac "${delete_args[@]}" "${copy_filters[@]}" \
         "${dest_dir:A}/files/" "$target_dir/" || return 1
     else
@@ -848,7 +854,7 @@ vault-pull() {
   _ai_vault_rsync -az "${copy_filters[@]}" \
     -e "ssh -F \"$ssh_cfg\"" \
     "lima-${vm_name}:$workspace/" "$pull_dir/files/" || return 1
-  _ai_vault_rsync -anic --delete "${copy_filters[@]}" \
+  _ai_vault_rsync_report -anic --delete "${copy_filters[@]}" \
     "$pull_dir/files/" "$target_dir/" > "$pull_dir/preview.txt" || return 1
   _ai_vault_check_host_base "$target_dir" "$AI_VAULT_LIMA/$vm_name/.copy-baseline" || {
     echo "Unsealed snapshot retained for manual merge: $pull_dir/files. No receipt created; automatic apply refused." >&2
@@ -1030,7 +1036,7 @@ EOF
   done
 
   local target_dir="${PWD:A}"
-  local stage_dir="" git_fp_before=""
+  local stage_dir="" git_fp_before="" stage_tool="$AI_VAULT_HOME/bin/ai-vault-stage.py"
 
   if (( live_mount && copy_mode )); then
     echo "Choose either '.' (live mount) or '--copy' (isolated copy), not both." >&2
@@ -1048,7 +1054,19 @@ EOF
     _ai_vault_transfer_filters "$target_dir" || return 1
     copy_filters=("${reply[@]}")
     stage_dir="$(mktemp -d "${TMPDIR:-/tmp}/ai-tmp-copy.XXXXXX")" || return 1
-    _ai_vault_rsync -a --safe-links --no-specials --no-devices "${copy_filters[@]}" "$target_dir/" "$stage_dir/" || { rm -rf "$stage_dir"; return 1; }
+    [[ -n "${AI_VAULT_RSYNC:-}" ]] || AI_VAULT_RSYNC=$("$AI_VAULT_HOME/bin/ai-sandbox" rsync-path) || return 1
+    local -a copy_args=(-a --info=nonreg0 --safe-links --no-specials --no-devices "${copy_filters[@]}" "$target_dir/" "$stage_dir/")
+    # Host links and special files that stay behind are not deletions, and the guest cannot replace them.
+    local skipped=""
+    local -a skipped_paths=()
+    skipped=$(python3 -I "$stage_tool" skipped "$AI_VAULT_RSYNC" "${copy_args[@]}") &&
+      _ai_vault_rsync "${copy_args[@]}" || { rm -rf "$stage_dir"; return 1; }
+    [[ -z "$skipped" ]] || skipped_paths=("${(@0)${skipped%$'\0'}}")
+    if (( ${#skipped_paths} )); then
+      print -ru2 -- "Not copied, and left alone on return: ${#skipped_paths} special files or links that leave the project (at most 20 shown):"
+      print -rlu2 -- "${(@q+)skipped_paths[1,20]}"
+      copy_filters+=("${(@)skipped_paths/#/--filter=- }")
+    fi
     mount_args=(-v "$stage_dir:/workspace" -w /workspace)
   fi
 
@@ -1123,14 +1141,13 @@ EOF
       elif [[ -z "$delta$extra" ]]; then
         rm -rf "$stage_dir"
       elif (( apply_copy )); then
-        if python3 -I "$AI_VAULT_HOME/bin/ai-vault-stage.py" check-copy "$stage_dir" &&
-           _ai_vault_rsync "${return_args[@]}" &&
+        if python3 -I "$stage_tool" apply-copy "$AI_VAULT_RSYNC" "${return_args[@]}" &&
            extra="$(_ai_vault_content_delta "${git_filters[@]}" "$stage_dir/" "$target_dir/")"; then
           echo "Applied non-.git changes from ephemeral copy into $target_dir."
           if [[ -z "$extra" ]]; then
             rm -rf "$stage_dir"
           else
-            echo "Files on the exclusion list were not applied:"
+            echo "Excluded files were not applied:"
             print -r -- "$extra"
             echo "Staged copy kept at: $stage_dir"
           fi
@@ -1143,10 +1160,16 @@ EOF
         echo "=== Ephemeral copy diff (host vs isolated copy) ==="
         [[ -z "$delta" ]] || print -r -- "$delta"
         [[ "$delta" != *'*deleting'* ]] || echo "Deletion lines are for information only: applying keeps host files."
-        [[ -n "$delta" ]] || { echo "Only files on the exclusion list changed. They are never applied:"; print -r -- "$extra"; }
+        [[ -n "$delta" ]] || { echo "Only excluded files changed. They are never applied:"; print -r -- "$extra"; }
         echo ""
         echo "Staged copy kept at: $stage_dir"
-        print -r -- "To apply non-.git changes: ${(q)AI_VAULT_RSYNC} ${(q)return_args[@]}"
+        # The printed command repeats the check, in case the stage is edited before it runs.
+        if python3 -I "$stage_tool" check-copy "$AI_VAULT_RSYNC" "${return_args[@]}"; then
+          print -r -- "To apply non-.git changes: python3 -I ${(q)stage_tool} apply-copy ${(q)AI_VAULT_RSYNC} ${(q)return_args[@]}"
+        else
+          (( run_status )) || run_status=1
+          print -ru2 -- "This copy is not safe to apply. Review it by hand."
+        fi
       fi
     fi
     print -r -- "$delta"$'\n'"$extra" | _ai_vault_activity "$activity" end --status "$run_status" --itemized

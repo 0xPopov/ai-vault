@@ -39,4 +39,16 @@ _ai_vault_rsync -a --safe-links "${reply[@]}" "$tmp/source/" "$tmp/dest/"
 for mixed in .ENV .Env.local Credentials.json ID_RSA .AWS .GIT/hooks .GIT/commondir .GIT/FETCH_HEAD; do
   [[ ! -e "$tmp/dest/$mixed" ]] || { print -u2 "FAIL: leaked $mixed"; exit 1; }
 done
+# .vaultignore patterns match any letter case too. Compare exact names: APFS would find omit for OMIT.
+rm -rf "$tmp/ignored" "$tmp/dest2"; mkdir -p "$tmp/ignored/Data" "$tmp/dest2"
+print -rl -- '# Keep comments' '' private.txt '/data/' 'log[a-c]?.x' 'back\slash' 'esc\aped*' '[!a]z' > "$tmp/ignored/.vaultignore"
+for name in PRIVATE.TXT Data/file LOGB1.X 'BACK\SLASH' ESCAPED1 bz keep.txt az logd1.x '# Keep comments'; do
+  print synthetic > "$tmp/ignored/$name"
+done
+_ai_vault_transfer_filters "$tmp/ignored"
+_ai_vault_rsync -a --safe-links "${reply[@]}" "$tmp/ignored/" "$tmp/dest2/"
+copied=("$tmp/dest2"/*(ND:t))
+expected=('# Keep comments' .vaultignore az keep.txt logd1.x)
+[[ "${(pj:\n:)${(@o)copied}}" == "${(pj:\n:)${(@o)expected}}" ]] ||
+  { print -u2 "FAIL: .vaultignore any-case rules copied: ${(j:, :)copied}"; exit 1; }
 print 'PASS: synthetic secrets/generated/staging excluded (case-insensitively); project rules add exclusions without overriding defaults'
