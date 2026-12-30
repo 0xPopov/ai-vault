@@ -302,6 +302,10 @@ Add `key_command` to a service instead of running `ai-keys set`. Your Mac runs t
 
 ---
 
+**Two agents on one project:** [docs/two-agents.md](docs/two-agents.md) shows how one agent writes and another one reviews.
+
+---
+
 ## Experimental: macOS Project VMs (`--os macos`)
 
 Linux is the default (`--os linux`). If you need **Xcode** or an **iOS Simulator**, you can run isolated macOS VMs inside the same encrypted vault using Lima's experimental macOS guest support.
