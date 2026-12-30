@@ -51,8 +51,12 @@ _iterm_set_profile() {
   fi
 }
 
+# These functions run in your interactive shell. "emulate -L zsh" keeps its options (such as ksh_arrays or
+# nobareglobqual) from changing what the guardrail checks.
+
 # Sets REPLY to the real path of $1. macOS shows its data volume twice: /System/Volumes/Data/Users is /Users.
 _ai_vault_real_path() {
+  emulate -L zsh
   REPLY="${1:A}"
   if [[ "${REPLY:l}" == /system/volumes/data || "${REPLY:l}" == /system/volumes/data/* ]]; then
     REPLY="${REPLY[21,-1]:-/}"
@@ -62,6 +66,7 @@ _ai_vault_real_path() {
 # True if $2 is $1 or lies below it. -ef matches existing paths across symlinks and letter case;
 # lexical comparison also catches targets that do not exist yet (such as an unmounted vault).
 _ai_vault_contains() {
+  emulate -L zsh
   [[ -n "${1:-}" && -n "${2:-}" ]] || return 1
   local REPLY outer inner
   _ai_vault_real_path "$1"; outer="$REPLY"
@@ -83,6 +88,7 @@ _ai_vault_contains() {
 # symbolic link on the way, and of every folder left with "..", which could be replaced by a link: whoever
 # can write to one of these folders decides which file is opened.
 _ai_vault_follow() {
+  emulate -L zsh
   local at="" part
   local -a todo=("${(@s:/:)1}")
   local -i links=0
@@ -112,6 +118,7 @@ _ai_vault_follow() {
 # Host isolation guardrail: refuse /, ~ and everything above it, credential folders and the vault itself.
 # The third argument "live" adds the rules for a writable mount.
 _ai_vault_check_safe_dir() {
+  emulate -L zsh
   local dir="$1" private cloud library=0 unsafe=0
   local label="${2:-AI sandbox}"
   if _ai_vault_contains "$HOME/Library" "$dir"; then

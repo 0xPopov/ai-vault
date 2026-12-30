@@ -202,6 +202,53 @@ AI_VAULT_SERVICES="$HOME/code/linked/services.json" allows "$HOME/code/app"
 AI_VAULT_SERVICES="$tmp/links/services.json" allows "$HOME/code/linked"
 print 'PASS: the service rules and every link that leads to them stay out of reach'
 
+# The guard runs in the interactive shell, so options from ~/.zshrc must not change it, whether they are set
+# before or after ai-vault is loaded. A wrong option could also make it hang, so there is a time limit.
+mkdir "$HOME/code/hard"
+print '{}' > "$tmp/links/hard.json"
+ln "$tmp/links/hard.json" "$HOME/code/hard/services.json"
+cat > "$tmp/options.zsh" <<'ZSH'
+if [[ "$2" == before ]]; then setopt ${=3}; fi
+source "$1/shell/ai-sandbox.zsh"
+if [[ "$2" == after ]]; then setopt ${=3}; fi
+bad() { print -u2 -r -- "with $OPTS: $1"; exit 1; }
+OPTS="$3 ($2)"
+refused() {
+  local text
+  if text=$(_ai_vault_check_safe_dir "$1" test live 2>&1); then bad "exposed $1"; fi
+  [[ "$text" == *"$2"* ]] || bad "wrong reason for $1: $text"
+}
+data=/System/Volumes/Data
+_ai_vault_real_path "$data$HOME/.ssh"
+[[ "$REPLY" == "$HOME/.ssh" ]] || bad "wrong real path: $REPLY"
+_ai_vault_follow "$HOME/code/linked/services.json" || bad 'a link was not followed'
+[[ "$REPLY" == "$T/rules/services.json" && "${reply[*]}" == "$HOME/code/linked" ]] || bad "wrong target: $REPLY, links in: ${reply[*]}"
+for dir in $data "$data$HOME" "$data$HOME/.ssh" "$data$HOME/Library/Keychains" "$HOME/.ssh/keys"; do
+  refused "$dir" 'host isolation guardrail'
+done
+for dir in "$HOME/code/app" "$data$HOME/code/app"; do
+  _ai_vault_check_safe_dir "$dir" test live || bad "refused $dir"
+done
+AI_VAULT_SERVICES="$HOME/code/linked/services.json" refused "$HOME/code/linked" 'outside the project'
+AI_VAULT_SERVICES="$T/links/leaves.json" refused "$HOME/code/leaves" 'outside the project'
+AI_VAULT_SERVICES="$T/links/hard.json" refused "$HOME/code/hard" 'no hard links'
+for option in ${=3}; do [[ -o $option ]] || bad "the guard changed $option"; done
+ZSH
+for flags in ksh_arrays 'no_bare_glob_qual null_glob' 'ksh_arrays no_bare_glob_qual null_glob'; do
+  for order in before after; do
+    python3 -I - "$tmp/options.zsh" "$root" "$order" "$flags" <<'PY' || fail "the guard depends on shell options: $flags ($order)"
+import os, signal, subprocess, sys
+probe = subprocess.Popen(["zsh", "-f", *sys.argv[1:]], start_new_session=True)
+try:
+    sys.exit(probe.wait(timeout=20))
+except subprocess.TimeoutExpired:
+    os.killpg(probe.pid, signal.SIGKILL)  # With its subshells: one of them is what hangs.
+    sys.exit("The guard hangs.")
+PY
+  done
+done
+print 'PASS: options of the interactive shell do not change the guard'
+
 # 5. install.sh quotes shell metacharacters safely in ~/.zshrc and rejects broken marker blocks.
 nasty="$tmp/it's \$(touch $tmp/pwned) \"here\""
 mkdir -p "$nasty/bin" "$nasty/shell" "$nasty/tests" "$tmp/inst-home" "$tmp/inst-bin"
