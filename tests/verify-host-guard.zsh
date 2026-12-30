@@ -99,6 +99,92 @@ if print -r -- "$warn_out" | grep -qE '^  $'; then
   fail '_ai_vault_git_warn emitted a phantom blank entry'
 fi
 
+# A program that is already configured is followed: "setup" selects it, then only its content changes.
+traces() {
+  local name="$1" before
+  new_repo
+  cd "$tmp/repo"
+  mkdir -p tools/h
+  print 'exit 0' > tools/h/pre-commit
+  eval "$2"
+  before=$(fingerprint "$PWD") || fail "the check crashed: $name"
+  eval "${3:-print evil >> tools/h/pre-commit}"
+  [[ "$before" != "$(fingerprint "$PWD")" ]] || fail "not followed: $name"
+}
+# Config syntax.
+config() { print -rn -- "$1" > .git/config; }
+traces 'comment ending in a backslash'        'config $'\''[core]\n\t# legacy C:\\hooks\\\n\thooksPath = tools/h\n'\'
+traces 'comment before a header'              'config $'\''; old\\\n[core]\n\thooksPath = tools/h\n'\'
+traces 'comment after a header'               'config $'\''[core] # x\\\n\thooksPath = tools/h\n'\'
+traces 'inline comment ending in a backslash' 'config $'\''[core]\n\tbare = false ; C:\\\n\thooksPath = tools/h\n'\'
+traces 'continued value'                      'config $'\''[core]\n\thooksPath = too\\\nls/\\\r\nh\r\n'\'
+traces 'byte order mark'                      'config $'\''\xef\xbb\xbf[core]\n\thooksPath = tools/h\n'\'
+traces 'two headers on one line'              'config $'\''[user][core] hooksPath = tools/h\n'\'
+traces 'bracket in a subsection'              'config $'\''[includeIf "gitdir:a]\\"b"] path = ../shared.gitconfig\n'\' 'print x >> shared.gitconfig'
+traces 'quotes, escapes and comment signs'    'mkdir "a#b;\"c"; print x > "a#b;\"c/pre-commit"; config $'\''[core]\n\thooksPath = "a#b;"\\"c # x\n'\' 'print x >> "a#b;\"c/pre-commit"'
+for odd in $'\f' $'\u2028' $'\u00a0'; do
+  traces 'unusual whitespace in a value'      'mkdir "h${odd}i$odd"; print x > "h${odd}i$odd/pre-commit"; config "[core]"$'\''\n\thooksPath = '\''"h${odd}i$odd"$'\'' \t\n'\' 'print x >> "h${odd}i$odd/pre-commit"'
+done
+
+# Repositories that Git accepts without the usual folders.
+bare() { mkdir b; print 'ref: refs/heads/main' > b/HEAD; print '[core]' > b/config; }
+traces 'bare repository with files as objects and refs' 'bare; touch b/objects b/refs; chmod +x b/objects b/refs' 'print x >> b/config'
+traces 'repository with HEAD and commondir' 'bare; mkdir common; print ../common > b/commondir; print "[core]" > common/config' 'print x >> common/config'
+
+# The same file under another name or in another place.
+traces 'config.worktree linked to a known config' 'mkdir -p pkg/.git; print "[core]" > pkg/.git/config' 'ln -s ../../.git/config pkg/.git/config.worktree'
+traces 'config linked from another repository' 'mkdir -p pkg/.git pkg/tools/hooks; ln -s ../../.git/config pkg/.git/config; print x > pkg/tools/hooks/pre-commit' 'print x >> pkg/tools/hooks/pre-commit'
+traces 'relative include in a linked config'   'mkdir -p pkg/.git; ln -s ../../.git/config pkg/.git/config; print "[core]" > pkg/shared.gitconfig' 'print x >> pkg/shared.gitconfig'
+
+# Pointers: only trailing CR and LF are not part of the name.
+for odd in 'evil ' ' evil' $'evil\nx' $'evil\fx' $'evil\u2028x' evil; do
+  traces 'commondir name' 'mkdir "$odd"; print "[core]" > "$odd/config"; print -rn -- "../$odd"$'\''\r\n\n'\'' > .git/commondir' 'print x >> "$odd/config"'
+  traces 'gitdir name'    'mkdir "src/$odd"; print "[core]" > "src/$odd/config"; print -rn -- "gitdir: $odd"$'\''\r\n\n'\'' > src/.git' 'print x >> "src/$odd/config"'
+done
+# Git takes the second space as part of the path, libgit2 skips it.
+traces 'gitdir with two spaces' 'mkdir src/evil; print "[core]" > src/evil/config; print "gitdir:  evil" > src/.git' 'print x >> src/evil/config'
+
+# Lookalikes are ordinary folders on most file systems.
+for odd in '.git.' '.git ' $'.\u200bgit'; do
+  traces 'repository inside a lookalike' 'mkdir -p "$odd/x/y/.git"; print "[core]" > "$odd/x/y/.git/config"' 'print x >> "$odd/x/y/.git/config"'
+done
+
+# A relative hooksPath starts at the worktree that uses it.
+traces 'hooks of a linked worktree' 'mkdir -p wt/tools/hooks; print x > wt/tools/hooks/pre-commit; print ../.. > .git/worktrees/w/commondir; print "gitdir: ../.git/worktrees/w" > wt/.git' 'print x >> wt/tools/hooks/pre-commit'
+traces 'hooks of a submodule'       'mkdir -p lib/a/own; print x > lib/a/own/pre-commit; print "[core] hooksPath = own" > .git/modules/lib/a/config; print "gitdir: ../../.git/modules/lib/a" > lib/a/.git' 'print x >> lib/a/own/pre-commit'
+
+# Attributes matter only when they can select a program.
+quiet_attributes() {
+  new_repo
+  cd "$tmp/repo"
+  local before=$(fingerprint "$PWD")
+  mkdir -p node_modules/fast-uri
+  print -r -- "$1" > node_modules/fast-uri/.gitattributes
+  [[ "$before" == "$(fingerprint "$PWD")" ]] || fail "harmless attributes were reported: $1"
+}
+quiet_attributes '* text=auto eol=lf'
+quiet_attributes $'# *.c filter=x\n\n*.png binary\n*.lock -diff linguist-generated=true\n/test export-ignore\n*.sh text eol=lf\r'
+for line in '*.txt filter=evil' '*.txt text diff=evil' '*.txt merge=evil' '"*.txt"filter=evil' '[attr]mac filter=evil' '*.txt mac'; do
+  detects "attributes: $line" 'print -r -- "$line" > src/.gitattributes'
+done
+detects 'linked .gitattributes'     'ln -s ../x src/.gitattributes'
+detects 'oversized .gitattributes'  'python3 -I -c "open(\"src/.gitattributes\", \"wb\").truncate(16 * 1024 * 1024 + 1)"'
+
+# Attributes and husky files never push a .git change out of the 20 names that are shown.
+new_repo
+cd "$tmp/repo"
+mkdir -p z .husky/x/.git
+before=$(fingerprint "$PWD")
+for i in {1..30}; do mkdir "a$i"; print '*.c filter=x' > "a$i/.gitattributes"; print x > ".husky/h$i"; done
+minor_only=$(_ai_vault_git_warn "$PWD" "$before" "$(fingerprint "$PWD")" 2>&1)
+[[ "$minor_only" == *'".husky/h1"'* && "$minor_only" == *'and 40 more'* ]] || fail 'husky and attributes changes are not shown'
+mkdir z/.git; print '[core]' > z/.git/config; print '[core]' > .husky/x/.git/config
+out=$(_ai_vault_git_warn "$PWD" "$before" "$(fingerprint "$PWD")" 2>&1)
+[[ "$out" == *'"z/.git/config"'* && "$out" == *'".husky/x/.git/config"'* ]] || fail 'attributes hide a .git change'
+if print -r -- "$minor_only$out" | grep -qE '^  +$'; then
+  fail 'the warning has a blank entry'
+fi
+
 # Normal work is quiet.
 new_repo
 cd "$tmp/repo"

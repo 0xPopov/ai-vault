@@ -24,67 +24,117 @@ def normalize_name(name):
     ).rstrip(' .')
 
 
-def _strip_config_comment(text):
-    """Strip unquoted Git config inline comments (# or ;) while preserving escapes and quotes."""
-    out = []
-    in_quote = False
-    i = 0
-    length = len(text)
-    while i < length:
-        ch = text[i]
-        if ch == '\\' and i + 1 < length:
-            out.append(ch)
-            out.append(text[i + 1])
-            i += 2
-            continue
-        if ch == '"':
-            in_quote = not in_quote
-            out.append(ch)
-        elif not in_quote and ch in ('#', ';'):
-            break
-        else:
-            out.append(ch)
-        i += 1
-    return ''.join(out)
+CONFIG_HEADER = re.compile(r'\[([A-Za-z0-9.-]*)(?:[ \t\r]+"(?:\\[^\n]|[^"\\\n])*")?\]')
+CONFIG_KEY = re.compile(r'([A-Za-z][A-Za-z0-9-]*)[ \t]*(=?)')
 
 
-def _unquote_config_value(raw):
-    """Unquote a Git config value (handles quoted segments and basic backslash escapes)."""
-    s = raw.strip()
-    out = []
-    in_quote = False
+def config_items(content):
+    """Yield (section, key, value) the way Git's config.c reads them. Subsection names are dropped.
+
+    Git rejects a file with a syntax error. Here only the rest of that line is skipped: recording too
+    much is safe, and other Git implementations are more tolerant.
+    """
+    if content.startswith(b'\xef\xbb\xbf'):
+        content = content[3:]
+    text = os.fsdecode(content).replace('\r\n', '\n') + '\n'
+    section = ''
     i = 0
-    length = len(s)
-    while i < length:
-        ch = s[i]
-        if ch == '\\' and i + 1 < length:
-            nxt = s[i + 1]
-            out.append({'n': '\n', 't': '\t', 'b': '\b'}.get(nxt, nxt))
-            i += 2
-            continue
-        if ch == '"':
-            in_quote = not in_quote
+    while i < len(text):
+        if text[i] in ' \t\r\n':
             i += 1
             continue
-        out.append(ch)
-        i += 1
-    return ''.join(out)
-
-
-def _config_logical_lines(text):
-    """Join Git config backslash-continued lines into logical lines."""
-    buf = ''
-    for line in text.splitlines():
-        combined = buf + line
-        # Count trailing backslashes; an odd number continues onto the next line.
-        bs = len(combined) - len(combined.rstrip('\\'))
-        if bs % 2 == 1:
-            buf = combined[:-1]
+        header = CONFIG_HEADER.match(text, i)
+        if header:
+            section = header.group(1).lower()
+            i = header.end()
+            continue
+        # A comment or a syntax error does not match either, and ends at the newline.
+        item = CONFIG_KEY.match(text, i)
+        if item and item.group(2):
+            value, i = _config_value(text, item.end())
+            yield section, item.group(1).lower(), value
         else:
-            yield combined
-            buf = ''
-    if buf:
-        yield buf
+            i = text.index('\n', i)
+
+
+def _config_value(text, i):
+    """(value, index after its line). Only a backslash outside a comment continues the line."""
+    out = []
+    keep = 0  # Length without trailing unquoted whitespace.
+    quoted = False
+    while i < len(text):
+        ch = text[i]
+        i += 1
+        if ch == '\n':
+            break
+        if not quoted and ch in ' \t\r':
+            if out:
+                out.append(ch)
+            continue
+        if not quoted and ch in '#;':
+            i = text.index('\n', i)
+            continue
+        if ch == '"':
+            quoted = not quoted
+        elif ch == '\\' and i < len(text):
+            ch = text[i]
+            i += 1
+            if ch != '\n':
+                out.append({'n': '\n', 't': '\t', 'b': '\b'}.get(ch, ch))
+        else:
+            out.append(ch)
+        keep = len(out)
+    return _c_string(''.join(out[:keep])), i
+
+
+def _c_string(text):
+    """Git paths end at the first NUL, and Python refuses a path that contains one."""
+    return text.split('\0', 1)[0]
+
+
+def pointer_targets(raw):
+    """Paths a commondir or gitdir: value can mean.
+
+    Git strips only trailing CR and LF: spaces and inner newlines belong to the name. libgit2, used by
+    many editors, trims all surrounding whitespace.
+    """
+    text = os.fsdecode(raw)
+    targets = (_c_string(text.rstrip('\r\n')), _c_string(text.strip(' \t\r\n\v\f')))
+    return [target for target in dict.fromkeys(targets) if target]
+
+
+# Attributes that never select a driver. Any other bare word can be a macro that does.
+PLAIN_ATTRIBUTES = {
+    b'text', b'crlf', b'eol', b'ident', b'binary', b'diff', b'merge', b'filter', b'whitespace', b'delta',
+    b'export-ignore', b'export-subst', b'lockable',
+}
+
+
+def selects_driver(content):
+    """True if a .gitattributes file can select a filter, diff or merge program from the Git config."""
+    if content.startswith(b'\xef\xbb\xbf'):
+        content = content[3:]
+    for line in content.split(b'\n'):
+        if line.lstrip(b' \t\r').startswith(b'#'):
+            continue
+        # Git accepts "*.c"filter=x without a space after the quoted pattern.
+        for word in line.replace(b'"', b' ').split()[1:]:
+            if word.startswith((b'filter=', b'diff=', b'merge=')):
+                return True
+            if (b'=' not in word and not word.startswith((b'-', b'!', b'linguist-', b'gitlab-'))
+                    and word not in PLAIN_ATTRIBUTES):
+                return True
+    return False
+
+
+def is_git_dir(names):
+    """Whether Git can take a folder with these entries for a repository.
+
+    Git only checks access to objects and refs, so executable files are enough, and with commondir they
+    are looked up elsewhere.
+    """
+    low = {name.casefold() for name in names}
+    return 'head' in low and ('commondir' in low or {'objects', 'refs'} <= low)
 
 
 class Fingerprint:
@@ -92,7 +142,9 @@ class Fingerprint:
         self.root = os.path.realpath(root)
         self.entries = {}
         self.git_dirs = set()
+        self.searched = set()
         self.configs = set()
+        self.trees = set()
 
     def inside(self, path):
         real = os.path.realpath(path)
@@ -144,57 +196,52 @@ class Fingerprint:
         """Record all files below path, such as a hooks folder."""
         if os.path.islink(path) or not os.path.isdir(path):
             self.add(path)
-        if not os.path.isdir(path) or not self.inside(path):
+        key = (os.path.normpath(path), os.path.realpath(path))
+        if key in self.trees or not os.path.isdir(path) or not self.inside(path):
             return
+        self.trees.add(key)
         for parent, dirs, files in os.walk(path):
             for name in files + [d for d in dirs if os.path.islink(os.path.join(parent, d))]:
                 if not name.endswith('.sample'):
                     self.add(os.path.join(parent, name))
 
-    def add_config(self, path, worktree, depth=0):
-        real = os.path.realpath(path)
-        if real in self.configs or depth > 10:
-            return
-        self.configs.add(real)
-        content = self.add(path)
-        if content is None:
-            return
-        section = ''
-        for raw_line in _config_logical_lines(content.decode('utf-8', 'replace')):
-            line = _strip_config_comment(raw_line)
-            header = re.match(r'\s*\[\s*([A-Za-z0-9.-]+)[^\]]*\]', line)
-            if header:
-                section = header.group(1).lower()
-                line = line[header.end():]
-            item = re.match(r'\s*([A-Za-z][A-Za-z0-9-]*)\s*=\s*(.*)', line)
-            if not item:
+    def add_attributes(self, path):
+        """Record a .gitattributes file, unless it is readable and only has harmless attributes."""
+        if not os.path.islink(path):
+            loaded = self.read(path)
+            if loaded and len(loaded[0]) == loaded[1] and not selects_driver(loaded[0]):
+                return
+        self.add(path)
+
+    def add_config(self, path, worktree):
+        pending = [path]
+        while pending:
+            path = pending.pop()
+            # Record every name. The same file read from another folder or worktree has other targets.
+            content = self.add(path)
+            context = (os.path.realpath(path), os.path.realpath(os.path.dirname(path)), worktree)
+            if content is None or context in self.configs:
                 continue
-            key = item.group(1).lower()
-            value = _unquote_config_value(item.group(2))
-            if not value:
-                continue
-            if value.startswith('~'):
-                expanded = os.path.expanduser(value)
-                target = expanded
-            elif section in ('include', 'includeif') and key == 'path':
-                target = os.path.join(os.path.dirname(path), value)
-            elif section == 'core' and key == 'hookspath':
-                target = os.path.join(worktree, value)
-            else:
-                continue
-            if section in ('include', 'includeif') and key == 'path':
-                if self.inside(target):
-                    self.add_config(target, worktree, depth + 1)
-            elif section == 'core' and key == 'hookspath':
-                if self.inside(target):
-                    self.add_tree(target)
+            self.configs.add(context)
+            for section, key, value in config_items(content):
+                if not value:
+                    continue
+                if section in ('include', 'includeif') and key == 'path':
+                    target = os.path.join(os.path.dirname(path), os.path.expanduser(value))
+                    if self.inside(target):
+                        pending.append(target)
+                elif section == 'core' and key == 'hookspath':
+                    target = os.path.join(worktree, os.path.expanduser(value))
+                    if self.inside(target):
+                        self.add_tree(target)
 
     def add_git_dir(self, path, worktree):
         """Record the control files of one repository and everything it points to."""
+        # A relative hooksPath starts at the worktree, so each worktree of a repository counts.
         real = os.path.realpath(path)
-        if real in self.git_dirs or not self.inside(path) or not os.path.isdir(path):
+        if (real, worktree) in self.git_dirs or not self.inside(path) or not os.path.isdir(path):
             return
-        self.git_dirs.add(real)
+        self.git_dirs.add((real, worktree))
         for name in ('config', 'config.worktree'):
             self.add_config(os.path.join(path, name), worktree)
         self.add_tree(os.path.join(path, 'hooks'))
@@ -202,15 +249,16 @@ class Fingerprint:
         self.add(os.path.join(path, 'gitdir'))
         common = self.add(os.path.join(path, 'commondir'))
         if common:
-            lines = os.fsdecode(common).splitlines()
-            if lines:
-                self.add_git_dir(os.path.join(path, lines[0].strip()), worktree)
+            for target in pointer_targets(common):
+                self.add_git_dir(os.path.join(path, target), worktree)
+        if real in self.searched:
+            return
+        self.searched.add(real)
         for group in ('modules', 'worktrees'):
             # Submodule names may contain slashes, so search for repositories at any depth.
             for parent, dirs, files in os.walk(os.path.join(path, group)):
-                files_low = {f.casefold() for f in files}
                 dirs_low = {d.casefold() for d in dirs}
-                if 'head' in files_low:
+                if 'head' in dirs_low | {f.casefold() for f in files}:
                     self.add_git_dir(parent, worktree)
                     dirs[:] = [
                         d for d in dirs
@@ -221,7 +269,7 @@ class Fingerprint:
         for parent, dirs, files in os.walk(self.root):
             for name in files:
                 if name.casefold() == '.gitattributes':
-                    self.add(os.path.join(parent, name))
+                    self.add_attributes(os.path.join(parent, name))
             for name in dirs:
                 if name.casefold() == '.husky':
                     self.add_tree(os.path.join(parent, name))
@@ -234,14 +282,14 @@ class Fingerprint:
                 if content is None:
                     self.entries.setdefault(os.path.relpath(path, self.root), 'repository')
                     self.add_git_dir(path, parent)
-                else:
-                    lines = content.splitlines()
-                    if lines and lines[0].startswith(b'gitdir:'):
-                        self.add_git_dir(os.path.join(parent, os.fsdecode(lines[0][7:]).strip()), parent)
-            dirs[:] = [d for d in dirs if normalize_name(d) != '.git']
-            files_low = {f.casefold() for f in files}
-            dirs_low = {d.casefold() for d in dirs}
-            if 'head' in files_low and 'objects' in dirs_low and 'refs' in dirs_low:
+                elif content[:7].lower() == b'gitdir:':
+                    # Git wants exactly one space here; any more are part of the path.
+                    raw = content[8:] if content[7:8] == b' ' else content[7:]
+                    for target in pointer_targets(raw):
+                        self.add_git_dir(os.path.join(parent, target), parent)
+            # Where a lookalike is an ordinary folder, it can hide a real repository further down.
+            dirs[:] = [d for d in dirs if d.casefold() != '.git']
+            if is_git_dir(dirs + files):
                 self.entries[os.path.relpath(parent, self.root)] = 'bare repository'
                 self.add_git_dir(parent, parent)
         return self.entries
