@@ -7,6 +7,8 @@ from pathlib import Path
 import re
 import stat
 import secrets
+import shlex
+import string
 import subprocess
 import tempfile
 import sys
@@ -29,35 +31,84 @@ def check_symlink_target(root, parent_path, path):
         if normalize_name(component) == '.git':
             raise ValueError('Git metadata symlink target: ' + shown(path.relative_to(root)))
     resolved = os.path.normpath(os.path.join(str(parent_path), content)) if not os.path.isabs(content) else os.path.normpath(content)
-    if os.path.dirname(resolved) == str(root) and normalize_name(os.path.basename(resolved)) == '.vaultignore':
-        raise ValueError('Control file symlink target: ' + shown(path.relative_to(root)))
+    # The second path also follows links on the way, such as a -> . for a/.vaultignore.
+    for resolved in (resolved, os.path.realpath(path)):
+        if os.path.dirname(resolved) == str(root) and normalize_name(os.path.basename(resolved)) == '.vaultignore':
+            raise ValueError('Control file symlink target: ' + shown(path.relative_to(root)))
     return content
+
+
+POSIX_LETTERS = {'lower': string.ascii_lowercase, 'upper': string.ascii_uppercase, 'xdigit': 'abcdefABCDEF',
+                 **dict.fromkeys(('alnum', 'alpha', 'graph', 'print'), string.ascii_letters)}
+
+
+def bracket_letters(pattern, start):
+    """Read the [set] at start as rsync's wildmatch.c does: the index after it and its ASCII letters.
+
+    None if the set is not closed.
+    """
+    i = start + 2 if pattern[start + 1:start + 2] in ('!', '^') else start + 1
+    letters, previous = set(), ''
+    try:
+        while True:
+            c = pattern[i]
+            if c == '-' and previous and pattern[i + 1] != ']':
+                i += 2 if pattern[i + 1] == '\\' else 1
+                letters.update(x for x in string.ascii_letters if previous <= x <= pattern[i])
+                c = ''
+            elif pattern.startswith('[:', i) and pattern[pattern.index(']', i + 2) - 1] == ':' and pattern[i + 2] != ']':
+                end = pattern.index(']', i + 2)
+                letters.update(POSIX_LETTERS.get(pattern[i + 2:end - 1], ''))
+                i, c = end, ''
+            else:
+                if c == '\\':
+                    i += 1
+                    c = pattern[i]
+                letters.update(x for x in string.ascii_letters if x == c)
+            previous = c
+            i += 1
+            if pattern[i] == ']':
+                return i + 1, letters
+    except (IndexError, ValueError):
+        return None
 
 
 def fold_pattern(pattern):
     """Rewrite an rsync pattern so its ASCII letters match in either case."""
     wild = any(c in pattern for c in '*?[')
+    if not wild and not any(c in string.ascii_letters for c in pattern):
+        return pattern
     folded, i = '', 0
     while i < len(pattern):
         c = pattern[i]
         if c == '[':
-            # Widen simple sets; keep the rest as written after a negated, escaped or POSIX one.
-            simple = re.compile(r'\[([^]\[\\!^\x80-\U0010ffff-](?:[^]\[\\\x80-\U0010ffff]*[^]\[\\\x80-\U0010ffff-])?)\]').match(pattern, i)
-            if not simple:
-                return folded + pattern[i:]
-            folded += '[' + simple[1] + simple[1].swapcase() + ']'
-            i = simple.end()
+            found = bracket_letters(pattern, i)
+            if not found:
+                # rsync never matches such a rule. Take the bracket as an ordinary character.
+                folded += '\\['
+                i += 1
+                continue
+            end, letters = found
+            body = pattern[i + 1:end]
+            missing = ''.join(sorted({x.swapcase() for x in letters} - letters))
+            # Letters go in front, where they cannot form a range. A negated set stays as written.
+            if missing and body[0] not in '!^':
+                body = missing + ('\\' if body[0] in ']-' else '') + body
+            folded += '[' + body
+            i = end
             continue
         if c == '\\':
             # rsync reads a backslash literally unless the pattern has a wildcard.
-            if wild and i + 1 < len(pattern):
+            if wild and i + 1 == len(pattern):
+                return folded + c
+            if wild:
                 i += 1
                 c = pattern[i]
-            if not (c.isascii() and c.isalpha()):
+            if c not in string.ascii_letters:
                 folded += '\\' + c
                 i += 1
                 continue
-        folded += '[' + c.lower() + c.upper() + ']' if c.isascii() and c.isalpha() else c
+        folded += '[' + c.lower() + c.upper() + ']' if c in string.ascii_letters else c
         i += 1
     return folded
 
@@ -68,7 +119,10 @@ def ignore_patterns(path):
     macOS file systems usually ignore case: PRIVATE.TXT from the guest is private.txt on the host.
     """
     patterns = []
-    for line in re.split('[\n\r]', os.fsdecode(Path(path).read_bytes())):
+    text = os.fsdecode(Path(path).read_bytes())
+    if '\0' in text:
+        raise ValueError('.vaultignore must not contain NUL bytes')
+    for line in re.split('[\n\r]', text):
         if line.strip() == '!' or line.strip().startswith(('+ ', '- ')):
             raise ValueError('.vaultignore accepts exclusion patterns only; filter-control syntax is forbidden')
         if line and line[0] not in '#;' and fold_pattern(line) != line:
@@ -76,12 +130,34 @@ def ignore_patterns(path):
     return patterns
 
 
+def escape_line(line):
+    r"""Write what a terminal could act on as rsync does, \#ooo per byte.
+
+    rsync itself leaves U+202E, and in some versions U+009B, alone if the locale is UTF-8.
+    """
+    return ''.join(c if c == '\t' or c.isprintable() else
+                   ''.join('\\#%03o' % byte for byte in c.encode('utf-8', 'surrogateescape'))
+                   for c in line.decode('utf-8', 'surrogateescape')).encode()
+
+
+def write_escaped(lines, stream):
+    for line in lines:
+        stream.write(escape_line(line.rstrip(b'\r\n')) + b'\n')
+
+
+def run_rsync(command, **options):
+    """Run rsync and pass on its errors escaped: they can name guest files."""
+    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
+    write_escaped(result.stderr.splitlines(), sys.stderr.buffer)
+    return result
+
+
 def list_transfer(command, source):
     """Ask rsync which paths below source the command would send; nothing is written."""
     with tempfile.TemporaryDirectory() as empty:
-        result = subprocess.run(
+        result = run_rsync(
             [command[0], '-n', *command[1:-2], '--no-c', '--out-format=n:%n', source, empty + '/'],
-            stdout=subprocess.PIPE, env={**os.environ, 'LC_ALL': 'C'})
+            env={**os.environ, 'LC_ALL': 'C'})
     if result.returncode:
         raise ValueError('Could not list the files to transfer')
     names = set()
@@ -165,14 +241,12 @@ def fingerprint(root):
     return hashlib.sha256(json.dumps(sorted(entries)).encode()).hexdigest()
 
 
-def escape_line(line):
-    r"""Write what a terminal could act on as rsync does, \#ooo per byte.
-
-    rsync itself leaves C1 controls such as U+009B alone in some versions and locales.
-    """
-    return ''.join(c if c == '\t' or c.isprintable() else
-                   ''.join('\\#%03o' % byte for byte in c.encode('utf-8', 'surrogateescape'))
-                   for c in line.decode('utf-8', 'surrogateescape')).encode()
+def shell_quote(word):
+    """Quote for the printed command, with bytes a terminal could act on in $'\\ooo' form."""
+    if word.isprintable():
+        return shlex.quote(word)
+    return "$'" + ''.join(c if c.isprintable() and c not in "\\'" else
+                          ''.join('\\%03o' % byte for byte in os.fsencode(c)) for c in word) + "'"
 
 
 def write_patterns(patterns):
@@ -193,8 +267,10 @@ def main():
                 os.unlink(temporary)
         return
     if sys.argv[1:] == ['escape']:
-        for line in sys.stdin.buffer:
-            sys.stdout.buffer.write(escape_line(line.rstrip(b'\n')) + b'\n')
+        write_escaped(sys.stdin.buffer, sys.stdout.buffer)
+        return
+    if sys.argv[1:2] == ['quote']:
+        print(' '.join(map(shell_quote, sys.argv[2:])))
         return
     if len(sys.argv) == 3 and sys.argv[1] == 'ignore-patterns':
         write_patterns(ignore_patterns(sys.argv[2]))
@@ -206,7 +282,9 @@ def main():
     if len(sys.argv) >= 5 and sys.argv[1] in ('check-copy', 'apply-copy'):
         check_copy(sys.argv[2:])
         if sys.argv[1] == 'apply-copy':
-            os.execvp(sys.argv[2], sys.argv[2:])
+            result = run_rsync(sys.argv[2:])
+            write_escaped(result.stdout.splitlines(), sys.stdout.buffer)
+            sys.exit(result.returncode if result.returncode >= 0 else 128 - result.returncode)
         return
     action, stage_arg, target_arg, *extra = sys.argv[1:]
     stage, target = Path(stage_arg).resolve(), Path(target_arg).resolve()

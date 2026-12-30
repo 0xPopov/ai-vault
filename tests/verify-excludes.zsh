@@ -51,4 +51,33 @@ copied=("$tmp/dest2"/*(ND:t))
 expected=('# Keep comments' .vaultignore az keep.txt logd1.x)
 [[ "${(pj:\n:)${(@o)copied}}" == "${(pj:\n:)${(@o)expected}}" ]] ||
   { print -u2 "FAIL: .vaultignore any-case rules copied: ${(j:, :)copied}"; exit 1; }
+# Sets, ranges and backslashes keep their meaning, and the letters after them match in any case.
+mkdir "$tmp/sets"
+for name in ASECRET.TXT bSECRET.TXT 1SECRET.TXT _SECRET.TXT ^SECRET.TXT -SECRET.TXT '[SECRET.TXT' '1\2' '1\\2'; do
+  print synthetic > "$tmp/sets/$name"
+done
+while IFS=$'\t' read -r pattern expected; do
+  print -r -- "$pattern" > "$tmp/sets/.vaultignore"
+  _ai_vault_transfer_filters "$tmp/sets"
+  rm -rf "$tmp/dest3"; mkdir "$tmp/dest3"
+  _ai_vault_rsync -a --safe-links "${reply[@]}" "$tmp/sets/" "$tmp/dest3/"
+  all=("$tmp/sets"/*(N:t)) copied=("$tmp/dest3"/*(N:t))
+  excluded=("${(@o)all:|copied}")
+  [[ "${(j: :)excluded}" == "${(j: :)${(@o)${(@s: :)expected}}}" ]] ||
+    { print -ru2 -- "FAIL: .vaultignore pattern $pattern excluded: $excluded"; exit 1; }
+done <<'PATTERNS'
+[!0-9]secret.txt	-SECRET.TXT ASECRET.TXT [SECRET.TXT ^SECRET.TXT _SECRET.TXT bSECRET.TXT
+[^0-9]secret.txt	-SECRET.TXT ASECRET.TXT [SECRET.TXT ^SECRET.TXT _SECRET.TXT bSECRET.TXT
+[[:digit:]]secret.txt	1SECRET.TXT
+[[:lower:]]secret.txt	ASECRET.TXT bSECRET.TXT
+[-a]secret.txt	-SECRET.TXT ASECRET.TXT
+[a-]secret.txt	-SECRET.TXT ASECRET.TXT
+[\a]secret.txt	ASECRET.TXT
+[A-_]secret.txt	ASECRET.TXT [SECRET.TXT ^SECRET.TXT _SECRET.TXT bSECRET.TXT
+[a-~]secret.txt	ASECRET.TXT bSECRET.TXT
+[secret.txt	[SECRET.TXT
+1\2	1\2
+PATTERNS
+printf 'private.txt\0' > "$tmp/sets/.vaultignore"
+if _ai_vault_transfer_filters "$tmp/sets"; then exit 1; fi
 print 'PASS: synthetic secrets/generated/staging excluded (case-insensitively); project rules add exclusions without overriding defaults'

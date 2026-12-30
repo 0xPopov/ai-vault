@@ -22,8 +22,10 @@ _ai_vault_rsync() {
 
 # For output that is shown or kept: file names can come from the guest and must not control the terminal.
 _ai_vault_rsync_report() {
-  setopt localoptions pipefail
-  _ai_vault_rsync "$@" | python3 -I "$AI_VAULT_HOME/bin/ai-vault-stage.py" escape
+  # Without multios off, zsh would send standard output to the inner pipe as well.
+  setopt localoptions pipefail nomultios
+  local -a escape=(python3 -I "$AI_VAULT_HOME/bin/ai-vault-stage.py" escape)
+  { _ai_vault_rsync "$@" 2>&1 >&3 3>&- | "${escape[@]}" >&2 3>&- } 3>&1 | "${escape[@]}"
 }
 
 # Hardware-aware VM resource defaults (override via env vars if desired)
@@ -804,7 +806,7 @@ vault-pull() {
     if _ai_vault_check_host_base "$target_dir" "$copy_state/.copy-baseline"; then
       python3 -I "$AI_VAULT_HOME/bin/ai-vault-stage.py" check-copy "${AI_VAULT_RSYNC:-$("$AI_VAULT_HOME/bin/ai-sandbox" rsync-path)}" \
         -ac "${copy_filters[@]}" "${dest_dir:A}/files/" "$target_dir/" || return 1
-      _ai_vault_rsync -ac "${delete_args[@]}" "${copy_filters[@]}" \
+      _ai_vault_rsync_report -ac "${delete_args[@]}" "${copy_filters[@]}" \
         "${dest_dir:A}/files/" "$target_dir/" || return 1
     else
       local pending
@@ -814,7 +816,7 @@ vault-pull() {
       echo "Host already contains this reviewed stage; recovering the baseline update."
     fi
     # Advance from the reviewed snapshot, not a possibly concurrently edited host.
-    _ai_vault_rsync -rlpc --prune-empty-dirs "${delete_args[@]}" "${copy_filters[@]}" \
+    _ai_vault_rsync_report -rlpc --prune-empty-dirs "${delete_args[@]}" "${copy_filters[@]}" \
       "${dest_dir:A}/files/" "$copy_state/.copy-baseline/" || return 1
     _ai_vault_check_host_base "$target_dir" "$copy_state/.copy-baseline" || {
       echo "Baseline still differs. Retry this stage with the SAME flags as the first apply; generation unchanged." >&2
@@ -851,7 +853,7 @@ vault-pull() {
     pull_dir=$(mktemp -d "$target_dir/.vault-pull-XXXXXXXX") || return 1
   fi
   mkdir "$pull_dir/files" || return 1
-  _ai_vault_rsync -az "${copy_filters[@]}" \
+  _ai_vault_rsync_report -az --info=nonreg0 "${copy_filters[@]}" \
     -e "ssh -F \"$ssh_cfg\"" \
     "lima-${vm_name}:$workspace/" "$pull_dir/files/" || return 1
   _ai_vault_rsync_report -anic --delete "${copy_filters[@]}" \
@@ -1064,7 +1066,7 @@ EOF
     [[ -z "$skipped" ]] || skipped_paths=("${(@0)${skipped%$'\0'}}")
     if (( ${#skipped_paths} )); then
       print -ru2 -- "Not copied, and left alone on return: ${#skipped_paths} special files or links that leave the project (at most 20 shown):"
-      print -rlu2 -- "${(@q+)skipped_paths[1,20]}"
+      print -rl -- "${(@q+)skipped_paths[1,20]}" | python3 -I "$stage_tool" escape >&2
       copy_filters+=("${(@)skipped_paths/#/--filter=- }")
     fi
     mount_args=(-v "$stage_dir:/workspace" -w /workspace)
@@ -1133,7 +1135,7 @@ EOF
       # Names and links in the copy come from the guest. rsync escapes control characters and does not
       # follow links; `diff` does neither, so a file name could send commands to the terminal.
       local -a git_filters=(--safe-links --no-specials --no-devices --exclude='.git' --exclude='.[gG][iI][tT]')
-      local -a return_args=(-ac "${git_filters[@]}" --exclude='/.[vV][aA][uU][lL][tT][iI][gG][nN][oO][rR][eE]' "${copy_filters[@]}" "$stage_dir/" "$target_dir/")
+      local -a return_args=(-ac --info=nonreg0 "${git_filters[@]}" --exclude='/.[vV][aA][uU][lL][tT][iI][gG][nN][oO][rR][eE]' "${copy_filters[@]}" "$stage_dir/" "$target_dir/")
       if ! delta="$(_ai_vault_content_delta --delete "${return_args[@]:1}")" ||
          ! extra="$(_ai_vault_content_delta "${git_filters[@]}" "$stage_dir/" "$target_dir/")"; then
         (( run_status )) || run_status=1
@@ -1165,7 +1167,7 @@ EOF
         echo "Staged copy kept at: $stage_dir"
         # The printed command repeats the check, in case the stage is edited before it runs.
         if python3 -I "$stage_tool" check-copy "$AI_VAULT_RSYNC" "${return_args[@]}"; then
-          print -r -- "To apply non-.git changes: python3 -I ${(q)stage_tool} apply-copy ${(q)AI_VAULT_RSYNC} ${(q)return_args[@]}"
+          print -r -- "To apply non-.git changes: $(python3 -I "$stage_tool" quote python3 -I "$stage_tool" apply-copy "$AI_VAULT_RSYNC" "${return_args[@]}")"
         else
           (( run_status )) || run_status=1
           print -ru2 -- "This copy is not safe to apply. Review it by hand."

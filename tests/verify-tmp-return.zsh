@@ -143,8 +143,9 @@ container() {
 cat > "$tmp/raw-rsync" <<'PY'
 #!/usr/bin/env python3
 import os, re, subprocess, sys
-result = subprocess.run([os.environ['REAL_RSYNC'], *sys.argv[1:]], stdout=subprocess.PIPE)
-sys.stdout.buffer.write(re.sub(rb'\\#([23][0-7]{2})', lambda m: bytes([int(m[1], 8)]), result.stdout))
+result = subprocess.run([os.environ['REAL_RSYNC'], *sys.argv[1:]], capture_output=True)
+for stream, text in (sys.stdout, result.stdout), (sys.stderr, result.stderr):
+    stream.buffer.write(re.sub(rb'\\#([23][0-7]{2})', lambda m: bytes([int(m[1], 8)]), text))
 sys.exit(result.returncode)
 PY
 chmod +x "$tmp/raw-rsync"
@@ -168,6 +169,34 @@ container() {
 }
 ai-tmp --no-proxy --copy --apply > "$tmp/result"
 [[ "$(cat file)" == updated && ! -e node_modules ]] || { print -u2 'FAIL: ignored content blocked the apply'; exit 1; }
+# Nor does rsync name guest special files while it applies, and errors that name guest files are escaped.
+container() {
+  while [[ "$1" != -v ]]; do shift; done
+  local stage="${2%:/workspace}"
+  print updated > "$stage/file"
+  mkfifo "$stage/"$'x\u009b31m\u202ey'
+}
+# Compare bytes: grep versions differ on raw ones.
+raw_codes() { python3 -c 'import re, sys; sys.exit(not re.search(rb"\x9b|\xe2\x80\xae", open(sys.argv[1], "rb").read()))' "$1"; }
+for engine in "$REAL_RSYNC" "$tmp/raw-rsync"; do
+  print original > file
+  AI_VAULT_RSYNC="$engine" ai-tmp --no-proxy --copy --apply > "$tmp/result" 2>&1
+  [[ "$(cat file)" == updated ]] && ! raw_codes "$tmp/result" || { print -u2 'FAIL: --apply shows raw guest names'; cat -v "$tmp/result" >&2; exit 1; }
+  print original > file
+  out=$(AI_VAULT_RSYNC="$engine" ai-tmp --no-proxy --copy 2>&1)
+  args=( "${(@Q)${(z)${out##*To apply non-.git changes: }}}" )
+  "${args[@]}" > "$tmp/result" 2>&1
+  print -r -- "$out" >> "$tmp/result"
+  [[ "$(cat file)" == updated ]] && ! raw_codes "$tmp/result" || { print -u2 'FAIL: manual apply shows raw guest names'; cat -v "$tmp/result" >&2; exit 1; }
+done
+# An rsync error keeps its status. The folder cannot make way for the file while it holds an excluded file.
+mkdir -p "$tmp/clash/"{stage,host/$'d\u009b\u202e'}
+print guest > "$tmp/clash/stage/"$'d\u009b\u202e'
+print secret > "$tmp/clash/host/"$'d\u009b\u202e/.env'
+rc=0
+python3 -I "$root/bin/ai-vault-stage.py" apply-copy "$tmp/raw-rsync" -ac --exclude=.env "$tmp/clash/stage/" "$tmp/clash/host/" > "$tmp/result" 2>&1 || rc=$?
+[[ $rc == 23 ]] && grep -qF 'd\#302\#233\#342\#200\#256' "$tmp/result" && ! raw_codes "$tmp/result" ||
+  { print -u2 "FAIL: rsync error lost or shown raw (rc=$rc)"; cat -v "$tmp/result" >&2; exit 1; }
 print 'PASS: refusals are escaped, unsafe copies get no apply command, ignored content does not block'
 
 # Host links that leave the project and special files are not copied. They are no deletions either.
@@ -179,6 +208,7 @@ ln -s "$tmp/outside" logs
 ln -s ../../outside sub/shared
 ln -s "$tmp/outside" 'odd[1]*'
 ln -s "$tmp/outside" $'line\nfeed'
+ln -s "$tmp/outside" $'it\'s\u009b\u202e'
 ln -s file inside
 mkfifo pipe
 container() { :; }
@@ -186,7 +216,8 @@ before=("$tmp"/ai-tmp-copy.*(N))
 ai-tmp --no-proxy --copy > "$tmp/result" 2> "$tmp/notice"
 after=("$tmp"/ai-tmp-copy.*(N))
 [[ ! -s "$tmp/result" && ${#before} == ${#after} ]] || { print -u2 'FAIL: skipped host links reported as changes'; cat "$tmp/result" >&2; exit 1; }
-grep -q 'left alone on return: 5 ' "$tmp/notice" && grep -q logs "$tmp/notice" || { print -u2 'FAIL: skipped paths not announced'; cat "$tmp/notice" >&2; exit 1; }
+grep -q 'left alone on return: 6 ' "$tmp/notice" && grep -q logs "$tmp/notice" || { print -u2 'FAIL: skipped paths not announced'; cat "$tmp/notice" >&2; exit 1; }
+! raw_codes "$tmp/notice" || { print -u2 'FAIL: raw terminal codes in the skipped paths'; exit 1; }
 container() {
   while [[ "$1" != -v ]]; do shift; done
   local stage="${2%:/workspace}"
@@ -203,6 +234,13 @@ ai-tmp --no-proxy --copy --apply > "$tmp/result" 2> "$tmp/notice"
 [[ "$(cat file)" == updated && "$(cat odd1x)" == guest && ! -e "$tmp/outside/new" ]] || { print -u2 'FAIL: other changes not applied'; exit 1; }
 kept=$(sed -n 's/^Staged copy kept at: //p' "$tmp/result")
 [[ -f "$kept/logs/new" ]] || { print -u2 'FAIL: guest work at a skipped path was lost'; exit 1; }
+# The printed command quotes such names for the shell without showing them raw.
+print original > file
+out=$(ai-tmp --no-proxy --copy 2>/dev/null)
+print -r -- "$out" > "$tmp/result"
+args=( "${(@Q)${(z)${out##*To apply non-.git changes: }}}" )
+name=$'--filter=- /it\'s\u009b\u202e'
+(( ${args[(Ie)$name]} )) && ! raw_codes "$tmp/result" || { print -u2 'FAIL: wrong quoting in the printed command'; exit 1; }
 print original > file
 rc=0
 GUEST_DIR=LOGS ai-tmp --no-proxy --copy --apply > "$tmp/result" 2>&1 || rc=$?
