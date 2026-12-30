@@ -747,9 +747,10 @@ EOF
   local workspace config isolate seal guard REPLY
   _ai_vault_protection network_isolation || return 1
   isolate="$REPLY"
-  # A sealed VM can be isolated later without a restart. While isolation is off, its web gate is open.
-  _ai_vault_protection live_switching || return 1
-  seal=$(( isolate || REPLY ))
+  # Every VM is sealed when it starts, so that the switch works later without a restart. While isolation
+  # is off, its web gate is open. AI_VAULT_LIVE_SWITCH=off gives it a normal network instead.
+  seal=1
+  [[ "${AI_VAULT_LIVE_SWITCH:-on}" != off ]] || seal="$isolate"
   _ai_vault_protection live_mount_guard || return 1
   guard=$(( REPLY && ! copy_mode ))
   config=$(LIMA_HOME="$AI_VAULT_LIMA" limactl list --json "$vm_name") || return 1
@@ -796,7 +797,13 @@ EOF
     fi
     echo "Starting VM '$vm_name'..."
     _ai_vault_session_state "$vm_name" "starting-$seal-$guard"
-    _ai_vault_start_vm "$vm_name" "$seal" "$config" || { _ai_vault_session_state "$vm_name" ""; return 1; }
+    if ! _ai_vault_start_vm "$vm_name" "$seal" "$config"; then
+      if (( isolate || ! seal )); then _ai_vault_session_state "$vm_name" ""; return 1; fi
+      echo "Starting '$vm_name' with a normal network: turning on network isolation will need a restart." >&2
+      LIMA_HOME="$AI_VAULT_LIMA" limactl stop --force "$vm_name" >/dev/null 2>&1
+      _ai_vault_session_state "$vm_name" "starting-0-$guard"
+      _ai_vault_start_vm "$vm_name" 0 "$config" || { _ai_vault_session_state "$vm_name" ""; return 1; }
+    fi
     (( guard )) || _ai_vault_session_state "$vm_name" ""
   fi
 
@@ -1272,8 +1279,10 @@ EOF
   local -a net_args=()
   _ai_vault_protection network_isolation || return 1
   isolate="$REPLY"
-  _ai_vault_protection live_switching || return 1
-  (( ! REPLY )) || isolate=1  # sealed, with a web gate that is open while network isolation is off
+  # Sealed also while isolation is off, with an open web gate, if this Mac can do it.
+  if (( ! isolate )) && [[ "${AI_VAULT_LIVE_SWITCH:-on}" != off ]] && _ai_vault_tmp_network_ready >/dev/null 2>&1; then
+    isolate=1
+  fi
   _ai_vault_protection live_mount_guard || return 1
   guard=$(( REPLY && live_mount ))
 

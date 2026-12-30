@@ -1,4 +1,5 @@
 #!/bin/zsh
+export AI_VAULT_LIVE_SWITCH=off
 # vault/oc --github and --service with the real ai-proxy, a fake Lima and a fake SSH tunnel.
 set -eu
 source "${0:A:h:h}/shell/ai-sandbox.zsh"

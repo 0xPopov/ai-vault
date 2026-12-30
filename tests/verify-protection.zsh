@@ -1,6 +1,7 @@
 #!/bin/zsh
 # vault and ai-tmp with both switches, a fake Lima and a fake Apple container.
 set -eu
+export AI_VAULT_LIVE_SWITCH=off
 unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY no_proxy NO_PROXY
 source "${0:A:h:h}/shell/ai-sandbox.zsh"
 _iterm_set_profile() { :; }
@@ -70,18 +71,27 @@ if NETWORKS='[{"vzNAT":true}]' run true; then fail 'second network accepted'; fi
 ! grep -q '^start' "$T/calls" || fail 'started with a second network'
 print 'PASS: isolated start, running open VM refused, other networks refused'
 
-# Live switching: sealed from the start, also while isolation is off. An open VM is not refused for it.
-print '{"live_switching": true}' > "$AI_VAULT_SETTINGS"; reset
+# The default: sealed from the start, also while isolation is off.
+unset AI_VAULT_LIVE_SWITCH
+switch false false; reset
 run sh -c 'curl -sm 5 http://127.0.0.2:9/' || fail 'live switching'
 grep -qx offline "$T/calls" || fail 'the VM is not sealed'
 grep -q '^ai-vault allows only public' "$T/out" || fail 'the gate is not open while isolation is off'
-print '{"live_switching": true, "network_isolation": true}' > "$AI_VAULT_SETTINGS"
+switch true false
 run sh -c 'curl -sm 5 http://127.0.0.2:9/' || fail 'sealed VM refused after switching on'
 grep -q '^Network isolation is on' "$T/out" || fail 'the gate did not close'
 ! grep -q '^stop' "$T/calls" || fail 'the VM was restarted'
-switch false false; reset; run true
-print '{"live_switching": true}' > "$AI_VAULT_SETTINGS"
+switch false false; reset
+NETWORKS='[{"vzNAT":true}]' run true || fail 'a VM with its own network does not start while isolation is off'
+[[ "$(tail -2 "$T/calls")" == $'start test-vm\nshell --workdir' ]] && ! grep -q offline "$T/calls" || fail 'fallback'
 run true || fail 'running open VM refused although isolation is off'
+reset
+ai-tmp --no-proxy shell -c true > "$T/out" 2>&1 || fail 'ai-tmp'
+grep -q -- '--network ai-vault-isolated' "$T/calls" || fail 'ai-tmp is not sealed'
+reset; rm -f "$T/net"
+OLD_MACOS=1 ai-tmp --no-proxy shell -c true > "$T/out" 2>&1 || fail 'ai-tmp needs macOS 26 although isolation is off'
+grep -q -- '--dns-option no-aaaa' "$T/calls" || fail 'ai-tmp fallback'
+export AI_VAULT_LIVE_SWITCH=off
 print 'PASS: live switching works in a VM that was started with isolation off'
 
 print '{' > "$AI_VAULT_SETTINGS"; reset

@@ -13,7 +13,7 @@ if [[ ! -d "$AI_VAULT_VOL" ]]; then print "The vault is locked. Unlock it, then 
 
 project="$(mktemp -d "$HOME/tmp-ai-protection.XXXXXX")" || exit 1
 project="${project:A}"
-export AI_VAULT_SETTINGS="$(mktemp -d)/settings.json" AI_VAULT_ACTIVITY=off AI_VAULT_MODE=project
+export AI_VAULT_SETTINGS="$(mktemp -d)/settings.json" AI_VAULT_ACTIVITY=off AI_VAULT_MODE=project AI_VAULT_LIVE_SWITCH=off  # some checks need an open network
 export AI_PROXY_KEY_ANTHROPIC_API_KEY=test-key-that-is-not-real
 vm="$("$root/bin/ai-sandbox" vm-name "$project")"
 cleanup() {
@@ -141,6 +141,21 @@ if on="$(vault bash probe.sh "$router" 2>"$project/err")"; then
   judge "vault" "$on" "$off"
   page no "$vm" network_isolation "no warning about the isolated VM"
   live_switch vault "$vm"
+  # The default start, with the switch off. Then the switch is turned on during the session.
+  vault-stop "$vm" >/dev/null 2>&1
+  rm -f at-*(N) go-*(N)
+  switch false false
+  print -r -- '. ./flip-web.sh; web first "$1"; pause 1; web second "$1"' > off-first.sh
+  sed '/^web first/,$d' flip.sh > flip-web.sh
+  (unset AI_VAULT_LIVE_SWITCH; vault bash off-first.sh "$router") >flip.out 2>&1 &
+  for (( i = 0; i < 120; i++ )); do [[ ! -f at-1 ]] || break; sleep 1; done
+  switch true false; sleep 2
+  page no "$vm" network_isolation "a machine from before the switch follows it"
+  touch go-1; wait $!
+  print -- "--- vault, started with the switch off:"; cat flip.out
+  if grep -q 'first web OPEN' flip.out && grep -q 'second web closed' flip.out && ! grep -qE 'LOCAL|around|LOST' flip.out; then
+    pass "vault: a machine that was started with the switch off can be isolated without a restart"
+  else fail "vault: start with the switch off, then isolate"; fi
   switch false false
   vault-stop "$vm" >/dev/null 2>&1
   back="$(vault bash probe.sh "$router" 2>/dev/null)"

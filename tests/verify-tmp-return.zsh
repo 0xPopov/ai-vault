@@ -1,4 +1,5 @@
 #!/bin/zsh
+export AI_VAULT_LIVE_SWITCH=off
 # Run the real transfer in both modes with a synthetic container workspace.
 set -eu
 root="${0:A:h:h}"

@@ -659,7 +659,7 @@ const PROTECTIONS = [
   { name: "network_isolation", title: "Network isolation",
     text: "The machine can only use the AI services and APIs you allow in ai-vault. Your Mac blocks everything else, also your local network. When you turn it off, running agents get web access.",
     on: "Only ai-proxy: AI services with a saved key, and services you allow with --github or --service",
-    off: "The internet and your local network. Running agents get web access at once; Git over SSH, ping and your local network work after the machine's next start",
+    off: "Web access: pages, npm, pip and Git over HTTPS. Not Git over SSH, ping or your local network",
     cost: "npm install, pip, git clone and web pages stop working in the machine" },
   { name: "live_mount_guard", title: "Live-mount guard",
     text: "Checks your project folder about every second while an agent can change it. If a Git hook or Git setting changes, the machine is stopped.",
@@ -682,7 +682,7 @@ function drawProtection() {
     on ? "" : el("div", { class: "note", role: "alert" }, icon("warning", "warning"), el("div", {}, "The saved switches cannot be read, so no session can start. Set a switch to repair this.")),
     el("section", {}, PROTECTIONS.map(({ name, title, text }) => {
       const active = Boolean(on && on[name]);
-      const { different, starting, gated, unknown, later = [] } = (state.mismatches || {})[name] || { different: [], starting: [], gated: [], unknown: state.demo || !on ? [] : ["The check"] };
+      const { different, starting, gated, unknown } = (state.mismatches || {})[name] || { different: [], starting: [], gated: [], unknown: state.demo || !on ? [] : ["The check"] };
       const partial = different.length + unknown.length > 0; // the switch and what runs do not match, or nobody knows
       return el("div", { class: "card" }, el("div", { class: "switch-row" },
         el("div", { class: "words" }, el("h3", {}, title), el("p", { class: "quiet" }, text)),
@@ -690,13 +690,9 @@ function drawProtection() {
         toggle(name, title, active, partial)),
         unknown.length ? el("p", { class: "gap" }, icon("warning", "warning"), el("span", {}, `${unknown.join(" and ")} did not answer, so machines that already run could not be checked.`)) : null,
         different.map((vm) => el("div", { class: "gap" }, icon("warning", "warning"),
-          el("span", {}, el("b", { class: "mono" }, vm.name), vm.folder ? [" (", el("span", { class: "mono" }, vm.folder), ")"] : "", active ? later.includes(vm.name) ? " was started before live switching was on. It needs one last restart" : " still runs without this protection" : " stays blocked until it stops", active ? ". Stopping it ends the agents in it." : ". It cannot be opened while it runs. Stop it, then start the agent again."),
+          el("span", {}, el("b", { class: "mono" }, vm.name), vm.folder ? [" (", el("span", { class: "mono" }, vm.folder), ")"] : "", active ? " was started with an open network. After one restart you can switch it while it runs" : " stays blocked until it stops", active ? ". Stopping it ends the agents in it." : ". It cannot be opened while it runs. Stop it, then start the agent again."),
           button("Stop it now", vm.action, vm.name, { danger: true, about: vm.name }))),
         gated.length ? el("div", { class: "gap quiet" }, icon("info"), el("span", {}, `${gated.join(", ")} ${active ? "no longer has" : "now has"} web access. The agent keeps running.`)) : null,
-        name !== "network_isolation" ? null : el("div", { class: "gap" }, el("div", { class: "words" }, el("b", {}, "Switch without a restart"),
-          el("p", { class: "quiet" }, "New machines can always be switched while agents work. While network isolation is off they have web access only: no Git over SSH, ping or local network."),
-          !active && later.length ? el("p", { class: "quiet" }, `Works in ${later.join(", ")} after its next start.`) : null),
-          toggle("live_switching", "Switch without a restart", Boolean(on && on.live_switching))),
         starting.length ? el("p", { class: "gap quiet" }, el("span", { class: "dot running" }), `${starting.join(", ")} is starting. The agent starts after the protection is active.`) : null);
     })),
     el("section", {}, el("h2", {}, "What each position does"), el("div", { class: "card scroll" }, el("table", {},

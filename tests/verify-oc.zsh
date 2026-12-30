@@ -1,4 +1,5 @@
 #!/bin/zsh
+export AI_VAULT_LIVE_SWITCH=off
 set -eu
 source "${0:A:h:h}/shell/ai-sandbox.zsh"
 _ai_vault_ensure_unlocked() { print -u2 'FAIL: unexpected unlock'; exit 77; }
