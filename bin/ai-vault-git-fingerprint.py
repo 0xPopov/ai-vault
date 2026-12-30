@@ -12,8 +12,79 @@ import os
 import re
 import stat
 import sys
+import unicodedata
 
 MAX_FILE_BYTES = 16 * 1024 * 1024
+
+
+def normalize_name(name):
+    return ''.join(
+        c for c in unicodedata.normalize('NFD', name).casefold()
+        if unicodedata.category(c) != 'Cf'
+    ).rstrip(' .')
+
+
+def _strip_config_comment(text):
+    """Strip unquoted Git config inline comments (# or ;) while preserving escapes and quotes."""
+    out = []
+    in_quote = False
+    i = 0
+    length = len(text)
+    while i < length:
+        ch = text[i]
+        if ch == '\\' and i + 1 < length:
+            out.append(ch)
+            out.append(text[i + 1])
+            i += 2
+            continue
+        if ch == '"':
+            in_quote = not in_quote
+            out.append(ch)
+        elif not in_quote and ch in ('#', ';'):
+            break
+        else:
+            out.append(ch)
+        i += 1
+    return ''.join(out)
+
+
+def _unquote_config_value(raw):
+    """Unquote a Git config value (handles quoted segments and basic backslash escapes)."""
+    s = raw.strip()
+    out = []
+    in_quote = False
+    i = 0
+    length = len(s)
+    while i < length:
+        ch = s[i]
+        if ch == '\\' and i + 1 < length:
+            nxt = s[i + 1]
+            out.append({'n': '\n', 't': '\t', 'b': '\b'}.get(nxt, nxt))
+            i += 2
+            continue
+        if ch == '"':
+            in_quote = not in_quote
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return ''.join(out)
+
+
+def _config_logical_lines(text):
+    """Join Git config backslash-continued lines into logical lines."""
+    buf = ''
+    for line in text.splitlines():
+        combined = buf + line
+        # Count trailing backslashes; an odd number continues onto the next line.
+        bs = len(combined) - len(combined.rstrip('\\'))
+        if bs % 2 == 1:
+            buf = combined[:-1]
+        else:
+            yield combined
+            buf = ''
+    if buf:
+        yield buf
 
 
 class Fingerprint:
@@ -21,22 +92,31 @@ class Fingerprint:
         self.root = os.path.realpath(root)
         self.entries = {}
         self.git_dirs = set()
+        self.configs = set()
 
     def inside(self, path):
         real = os.path.realpath(path)
         return real == self.root or real.startswith(self.root.rstrip('/') + '/')
 
     def read(self, path):
-        """Content of a regular file, or None. O_NONBLOCK: opening a FIFO must not hang the host."""
+        """(content, size) of a regular file, or None. O_NONBLOCK: opening a FIFO must not hang the host."""
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
         except OSError:
             return None
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            os.close(fd)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                os.close(fd)
+                return None
+            with os.fdopen(fd, 'rb') as stream:
+                return stream.read(MAX_FILE_BYTES), info.st_size
+        except OSError:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
             return None
-        with os.fdopen(fd, 'rb') as stream:
-            return stream.read(MAX_FILE_BYTES)
 
     def add(self, path):
         """Record one file or link. Returns its content for pointer files."""
@@ -47,12 +127,16 @@ class Fingerprint:
             return None
         parts = [stat.S_IFMT(info.st_mode), info.st_mode & 0o111]
         if stat.S_ISLNK(info.st_mode):
-            parts.append(os.readlink(path))
+            try:
+                parts.append(os.readlink(path))
+            except OSError:
+                return None
         content = None
         if self.inside(path):
-            content = self.read(path)
-            if content is not None:
-                parts += [hashlib.sha256(content).hexdigest(), os.stat(path).st_size]
+            loaded = self.read(path)
+            if loaded is not None:
+                content, size = loaded
+                parts += [hashlib.sha256(content).hexdigest(), size]
         self.entries[name] = hashlib.sha256(json.dumps(parts).encode()).hexdigest()
         return content
 
@@ -68,27 +152,40 @@ class Fingerprint:
                     self.add(os.path.join(parent, name))
 
     def add_config(self, path, worktree, depth=0):
+        real = os.path.realpath(path)
+        if real in self.configs or depth > 10:
+            return
+        self.configs.add(real)
         content = self.add(path)
-        if content is None or depth > 10:
+        if content is None:
             return
         section = ''
-        for line in content.decode('utf-8', 'replace').splitlines():
-            header = re.match(r'\s*\[\s*([A-Za-z0-9.-]+)', line)
+        for raw_line in _config_logical_lines(content.decode('utf-8', 'replace')):
+            line = _strip_config_comment(raw_line)
+            header = re.match(r'\s*\[\s*([A-Za-z0-9.-]+)[^\]]*\]', line)
             if header:
                 section = header.group(1).lower()
-                line = line[line.find(']') + 1:]
+                line = line[header.end():]
             item = re.match(r'\s*([A-Za-z][A-Za-z0-9-]*)\s*=\s*(.*)', line)
             if not item:
                 continue
-            key, value = item.group(1).lower(), item.group(2).strip().strip('"')
-            if not value or value.startswith('~'):
+            key = item.group(1).lower()
+            value = _unquote_config_value(item.group(2))
+            if not value:
                 continue
-            if section in ('include', 'includeif') and key == 'path':
+            if value.startswith('~'):
+                expanded = os.path.expanduser(value)
+                target = expanded
+            elif section in ('include', 'includeif') and key == 'path':
                 target = os.path.join(os.path.dirname(path), value)
-                if self.inside(target) and os.path.relpath(target, self.root) not in self.entries:
-                    self.add_config(target, worktree, depth + 1)
             elif section == 'core' and key == 'hookspath':
                 target = os.path.join(worktree, value)
+            else:
+                continue
+            if section in ('include', 'includeif') and key == 'path':
+                if self.inside(target):
+                    self.add_config(target, worktree, depth + 1)
+            elif section == 'core' and key == 'hookspath':
                 if self.inside(target):
                     self.add_tree(target)
 
@@ -105,33 +202,48 @@ class Fingerprint:
         self.add(os.path.join(path, 'gitdir'))
         common = self.add(os.path.join(path, 'commondir'))
         if common:
-            self.add_git_dir(os.path.join(path, os.fsdecode(common).strip()), worktree)
+            lines = os.fsdecode(common).splitlines()
+            if lines:
+                self.add_git_dir(os.path.join(path, lines[0].strip()), worktree)
         for group in ('modules', 'worktrees'):
             # Submodule names may contain slashes, so search for repositories at any depth.
             for parent, dirs, files in os.walk(os.path.join(path, group)):
-                if 'HEAD' in files:
+                files_low = {f.casefold() for f in files}
+                dirs_low = {d.casefold() for d in dirs}
+                if 'head' in files_low:
                     self.add_git_dir(parent, worktree)
-                    dirs[:] = [d for d in dirs if d in ('modules', 'worktrees') or 'objects' not in dirs]
+                    dirs[:] = [
+                        d for d in dirs
+                        if d.casefold() in ('modules', 'worktrees') or 'objects' not in dirs_low
+                    ]
 
     def scan(self):
         for parent, dirs, files in os.walk(self.root):
+            for name in files:
+                if name.casefold() == '.gitattributes':
+                    self.add(os.path.join(parent, name))
+            for name in dirs:
+                if name.casefold() == '.husky':
+                    self.add_tree(os.path.join(parent, name))
             for name in dirs + files:
-                # macOS finds .GIT when Git asks for .git.
-                if name.casefold() != '.git':
+                # macOS matches .GIT and Unicode lookalikes when Git asks for .git.
+                if normalize_name(name) != '.git':
                     continue
                 path = os.path.join(parent, name)
                 content = self.add(path) if name in files or os.path.islink(path) else None
                 if content is None:
                     self.entries.setdefault(os.path.relpath(path, self.root), 'repository')
                     self.add_git_dir(path, parent)
-                elif content.startswith(b'gitdir:'):
-                    self.add_git_dir(os.path.join(parent, os.fsdecode(content[7:]).strip()), parent)
-            dirs[:] = [d for d in dirs if d.casefold() != '.git']
-            if 'HEAD' in files and 'objects' in dirs and 'refs' in dirs:
+                else:
+                    lines = content.splitlines()
+                    if lines and lines[0].startswith(b'gitdir:'):
+                        self.add_git_dir(os.path.join(parent, os.fsdecode(lines[0][7:]).strip()), parent)
+            dirs[:] = [d for d in dirs if normalize_name(d) != '.git']
+            files_low = {f.casefold() for f in files}
+            dirs_low = {d.casefold() for d in dirs}
+            if 'head' in files_low and 'objects' in dirs_low and 'refs' in dirs_low:
                 self.entries[os.path.relpath(parent, self.root)] = 'bare repository'
                 self.add_git_dir(parent, parent)
-        # Husky keeps the real hooks next to the folder that core.hooksPath names.
-        self.add_tree(os.path.join(self.root, '.husky'))
         return self.entries
 
 

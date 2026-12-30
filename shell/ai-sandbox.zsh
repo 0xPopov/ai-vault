@@ -130,7 +130,9 @@ _ai_vault_activity() {
 # $1 folder, $2 state before, $3 state after, $4 activity log
 _ai_vault_git_warn() {
   [[ "$2" != "$3" ]] || return 0
-  local -a before=("${(@f)2}") after=("${(@f)3}") changed
+  local -a before=() after=() changed=()
+  [[ -z "$2" ]] || before=("${(@f)2}")
+  [[ -z "$3" ]] || after=("${(@f)3}")
   changed=("${(@)after:|before}" "${(@)before:|after}")
   changed=("${(@u)changed#*  }")
   print -rl -- $changed | _ai_vault_activity "${4:-}" git

@@ -67,13 +67,37 @@ detects 'nested repository'      'mkdir -p src/x/.git; print x > src/x/.git/conf
 detects 'other letter case'      'mkdir -p src/x/.GIT; print x > src/x/.GIT/config'
 detects '.git pointer file'      'print "gitdir: ../evil" > src/.git'
 detects 'bare repository'        'mkdir -p b/objects b/refs; print x > b/HEAD; print x > b/config'
+detects 'case-variant bare repo' 'mkdir -p b2/OBJECTS b2/REFS; print x > b2/head; print x > b2/config'
+detects 'unicode .git lookalike' $'mkdir -p src/u/.\u200bgit; print x > src/u/.\u200bgit/config'
+detects 'working .gitattributes' 'print "*.c filter=evil" > .gitattributes'
+detects 'nested .husky hook'     'mkdir -p packages/app/.husky; print x > packages/app/.husky/pre-commit'
+detects 'config inline comment'  $'printf "[core]\\n\\thooksPath = tools/hooks2 # comment\\n" > .git/config; mkdir -p tools/hooks2; print x > tools/hooks2/pre-commit'
+detects 'config line continuation' $'printf "[core]\\n\\thooksPath = tools/\\x5c\\nhooks3\\n" > .git/config; mkdir -p tools/hooks3; print x > tools/hooks3/pre-commit'
 detects '.git replaced by file'  'mv .git moved; print "gitdir: moved" > .git'
 detects 'hooks replaced by link' 'mv .git/hooks h; ln -s ../h .git/hooks'
+# Verify inline comments and line continuations actually trace hooksPath changes after config is already set.
+new_repo
+cd "$tmp/repo"
+mkdir -p tools/h2 tools/h3
+printf '[core]\n\thooksPath = tools/h2 # trailing comment\n[include]\n\tpath = ../\\\ninc.gitconfig\n' > .git/config
+print '[core]' > inc.gitconfig
+print 'exit 0' > tools/h2/pre-commit
+before=$(fingerprint "$PWD")
+print 'evil' >> tools/h2/pre-commit
+[[ "$before" != "$(fingerprint "$PWD")" ]] || fail 'not detected: hooksPath with inline comment'
+before=$(fingerprint "$PWD")
+print 'evil' >> inc.gitconfig
+[[ "$before" != "$(fingerprint "$PWD")" ]] || fail 'not detected: include.path with line continuation'
 mkdir "$tmp/empty"
 before=$(fingerprint "$tmp/empty")
 mkdir -p "$tmp/empty/.git"
 print '[core]' > "$tmp/empty/.git/config"
-[[ "$before" != "$(fingerprint "$tmp/empty")" ]] || fail 'not detected: repository created in a plain folder'
+after=$(fingerprint "$tmp/empty")
+[[ "$before" != "$after" ]] || fail 'not detected: repository created in a plain folder'
+warn_out=$(_ai_vault_git_warn "$tmp/empty" "$before" "$after" 2>&1)
+if print -r -- "$warn_out" | grep -qE '^  $'; then
+  fail '_ai_vault_git_warn emitted a phantom blank entry'
+fi
 
 # Normal work is quiet.
 new_repo
