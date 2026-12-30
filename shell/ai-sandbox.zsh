@@ -51,11 +51,21 @@ _iterm_set_profile() {
   fi
 }
 
+# Sets REPLY to the real path of $1. macOS shows its data volume twice: /System/Volumes/Data/Users is /Users.
+_ai_vault_real_path() {
+  REPLY="${1:A}"
+  if [[ "${REPLY:l}" == /system/volumes/data || "${REPLY:l}" == /system/volumes/data/* ]]; then
+    REPLY="${REPLY[21,-1]:-/}"
+  fi
+}
+
 # True if $2 is $1 or lies below it. -ef matches existing paths across symlinks and letter case;
 # lexical comparison also catches targets that do not exist yet (such as an unmounted vault).
 _ai_vault_contains() {
   [[ -n "${1:-}" && -n "${2:-}" ]] || return 1
-  local outer="${1:A}" inner="${2:A}"
+  local REPLY outer inner
+  _ai_vault_real_path "$1"; outer="$REPLY"
+  _ai_vault_real_path "$2"; inner="$REPLY"
   local outer_low="${outer:l}" inner_low="${inner:l}"
   [[ "$outer" == "/" ]] && return 0
   if [[ "$inner" == "$outer" || "$inner" == "$outer"/* ||
@@ -69,15 +79,52 @@ _ai_vault_contains() {
   done
 }
 
+# Follow $1 like the kernel does. Sets REPLY to the file it opens and reply to the real folder of every
+# symbolic link on the way: whoever can write to one of these folders decides which file is opened.
+_ai_vault_follow() {
+  local at="" part
+  local -a todo=("${(@s:/:)1}")
+  local -i links=0
+  [[ "$1" == /* ]] || todo=("${(@s:/:)PWD}" "$todo[@]")
+  reply=()
+  while (( ${#todo} )); do
+    part="${todo[1]}"
+    shift todo
+    case "$part" in
+      ''|.) continue ;;
+      ..) at="${at%/*}"; continue ;;
+    esac
+    if [[ -L "$at/$part" ]]; then
+      (( links += 1 ))
+      (( links <= 40 )) || return 1
+      reply+=("${at:-/}")
+      part=$(readlink "$at/$part") || return 1
+      todo=("${(@s:/:)part}" "$todo[@]")
+      [[ "$part" != /* ]] || at=""
+    else
+      at="$at/$part"
+    fi
+  done
+  REPLY="${at:-/}"
+}
+
 # Host isolation guardrail: refuse /, ~ and everything above it, credential folders and the vault itself.
 # The third argument "live" adds the rules for a writable mount.
 _ai_vault_check_safe_dir() {
-  local dir="$1" private unsafe=0
+  local dir="$1" private cloud library=0 unsafe=0
   local label="${2:-AI sandbox}"
-  if [[ "$dir" == "/" ]] || _ai_vault_contains "$dir" "$HOME" ||
+  if _ai_vault_contains "$HOME/Library" "$dir"; then
+    library=1
+    # iCloud Drive, Dropbox, Google Drive and OneDrive keep ordinary projects below these two folders.
+    for cloud in "$HOME/Library/Mobile Documents" "$HOME/Library/CloudStorage"; do
+      if _ai_vault_contains "$cloud" "$dir" && ! _ai_vault_contains "$dir" "$cloud"; then library=0; fi
+    done
+  fi
+  if (( library )) || [[ "$dir" == "/" ]] || _ai_vault_contains "$dir" "$HOME" ||
+     _ai_vault_contains /System "$dir" ||
      _ai_vault_contains "$dir" "$AI_VAULT_VOL" || _ai_vault_contains "$AI_VAULT_VOL" "$dir" ||
-     _ai_vault_contains "$dir" "$AI_VAULT_BUNDLE" || _ai_vault_contains "$AI_VAULT_BUNDLE" "$dir" ||
-     _ai_vault_contains "$HOME/Library" "$dir"; then
+     _ai_vault_contains "$dir" "$AI_VAULT_LIMA" || _ai_vault_contains "$AI_VAULT_LIMA" "$dir" ||
+     _ai_vault_contains "$dir" "$AI_VAULT_BUNDLE" || _ai_vault_contains "$AI_VAULT_BUNDLE" "$dir"; then
     unsafe=1
   fi
   for private in .ssh .aws .azure .gnupg .kube .docker .config/gcloud .config/gh .config/op Library/Keychains; do
@@ -99,13 +146,18 @@ _ai_vault_check_safe_dir() {
       return 1
     fi
   fi
-  # A guest must never be able to create or edit the service rules, not even in a session that does not
-  # use them. -ef also matches a path typed in another letter case; (Nl+1) finds hard links.
-  local rules="${AI_VAULT_SERVICES:-$HOME/.config/ai-vault/services.json}"
-  rules="${rules:A}"
-  local -a linked=("$rules"(Nl+1))
-  if [[ ${#linked} -gt 0 ]] || _ai_vault_contains "$dir" "$rules" || _ai_vault_contains "$rules" "$dir"; then
-    echo "Refusing to expose the service rules to $label: $rules must be outside the project and have no hard links." >&2
+  # A guest must never be able to create, edit or replace the service rules, not even in a session that does
+  # not use them. So a symbolic link that leads to them counts too, and (Nl+1) finds hard links.
+  local rules="${AI_VAULT_SERVICES:-$HOME/.config/ai-vault/services.json}" REPLY="" folder exposed=0
+  local -a reply=() linked=()
+  _ai_vault_follow "$rules" || exposed=1
+  linked=("$REPLY"(Nl+1))
+  if [[ ${#linked} -gt 0 ]] || _ai_vault_contains "$dir" "$REPLY" || _ai_vault_contains "$REPLY" "$dir"; then exposed=1; fi
+  for folder in "$reply[@]"; do
+    if _ai_vault_contains "$dir" "$folder"; then exposed=1; fi
+  done
+  if (( exposed )); then
+    print -ru2 -- "Refusing to expose the service rules to $label: ${(V)rules} and every link to it must be outside the project and have no hard links."
     return 1
   fi
 }

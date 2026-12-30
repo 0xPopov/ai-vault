@@ -83,31 +83,53 @@ touch "$ZSHRC"
 START_MARK="# >>> ai-vault >>>"
 END_MARK="# <<< ai-vault <<<"
 python3 -I - "$ZSHRC" "$START_MARK" "$END_MARK" "${REPO_ROOT}/shell/ai-sandbox.zsh" <<'PY'
+import contextlib
+import os
 import shlex
+import stat
 import sys
+import tempfile
 
-path, start, end, script = sys.argv[1:5]
-block = f"{start}\nsource {shlex.quote(script)}\n{end}"
-with open(path, "r", encoding="utf-8") as f:
-    txt = f.read()
+# Bytes only: ~/.zshrc may hold a literal carriage return (bindkey) or text that is not UTF-8.
+path, start, end = map(os.fsencode, sys.argv[1:4])
+block = start + b"\nsource " + os.fsencode(shlex.quote(sys.argv[4])) + b"\n" + end
+target = os.path.realpath(path)  # Keep a symlinked ~/.zshrc a symlink.
+with open(target, "rb") as f:
+    old = f.read()
+    info = os.fstat(f.fileno())
 
-s = txt.find(start)
+s = old.find(start)
 if s != -1:
-    e = txt.find(end, s + len(start))
+    e = old.find(end, s + len(start))
     if e == -1:
         print(
-            f"Error: {path} contains '{start}' without a matching '{end}'. "
+            f"Error: {sys.argv[1]} contains '{sys.argv[2]}' without a matching '{sys.argv[3]}'. "
             "Fix or remove the incomplete block and re-run ./install.sh.",
             file=sys.stderr,
         )
         sys.exit(1)
-    new_txt = txt[:s] + block + txt[e + len(end):]
+    new = old[:s] + block + old[e + len(end):]
 else:
-    sep = "" if not txt or txt.endswith("\n") else "\n"
-    new_txt = f"{txt}{sep}\n{block}\n"
+    sep = b"" if not old or old.endswith(b"\n") else b"\n"
+    new = old + sep + b"\n" + block + b"\n"
+if new == old:
+    sys.exit(0)
 
-with open(path, "w", encoding="utf-8") as f:
-    f.write(new_txt)
+# Replace the file in one step, so that an interrupted install never leaves half of it.
+fd, tmp = tempfile.mkstemp(prefix=b".zshrc.ai-vault.", dir=os.path.dirname(target))
+try:
+    with open(fd, "wb") as f:
+        f.write(new)
+        with contextlib.suppress(PermissionError):
+            os.fchown(fd, info.st_uid, info.st_gid)
+        os.fchmod(fd, stat.S_IMODE(info.st_mode))
+        f.flush()
+        os.fsync(fd)
+    os.replace(tmp, target)
+except BaseException:
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(tmp)
+    raise
 PY
 
 echo ""

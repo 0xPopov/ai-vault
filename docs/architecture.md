@@ -40,8 +40,8 @@ background server keeps the address and token of the session that started it. `o
 In a `vault` shell, use `opencode --standalone`.
 
 Services use the same rules as `--github`. The definition file and the key stay on the host. Every
-`vault` and `ai-tmp` start is refused if the project contains that file or the file has a hard link. This also
-applies without `--service`, because a guest could change the rules for a later session. The pinned URL
+`vault` and `ai-tmp` start is refused if the project contains that file or a symbolic link that leads to it, or
+if the file has a hard link. This also applies without `--service`, because a guest could change the rules for a later session. The pinned URL
 includes the account or repository, so guest input never selects it. Redirects are passed back, not followed.
 
 A service key comes from Keychain, or from the service's `key_command` (1Password, Proton Pass, KeePassXC or any
@@ -59,7 +59,7 @@ Keychain. The guest cannot change the command, because it is part of the protect
 ### 2. Copy Mode vs. Live-Mount Mode (`.git` & Exclusions Protection)
 - **Live-mount (`vault` / `oc` / `ai-tmp .`):** Fast two-way sync with your Mac IDE. On entry and exit, `bin/ai-vault-git-fingerprint.py` records every file that can make host Git run a program: `config`, `config.worktree`, hooks, `core.hooksPath` and `include.path` targets inside the project, `commondir`/`gitdir` pointers, submodules, worktrees, nested and bare repositories, and a `.git` that did not exist before. A difference is reported with the file names. This detects changes, it does not prevent them: Git run by an editor or prompt during the session, or writes by a VM that is still running afterwards, are not covered. Switching a marked copy VM back to a live mount requires explicit `vault --rebind`.
 - **Copy mode (`vault --copy` / `oc --copy` / `ai-tmp --copy`):** Zero host mounts (`--mount-none`) using upstream `rsync >= 3.5.2`. Persistent VMs initialize `/workspace` once with `config/copy-excludes` + optional `.vaultignore` and track a host baseline + `.copy-generation`. `vault-pull` seals a private snapshot (`files/` + `receipt.json`, skipping devices, special files, `.vaultignore`, and `.git` in any ASCII case) for offline `vault-pull --apply [--delete] <stage>`.
-- **Host path & network guardrails:** Host-side Python runs with `-I`, so that files in the project are never imported as modules. Both `vault` and `ai-tmp` refuse to mount or copy `/`, `~` or any folder above it, `~/Library`, credential folders (`~/.ssh`, `~/.aws`, `~/.gnupg` and others), the vault volume, or any directory containing `services.json` (or when it has a hard link). Persistent VMs enforce Lima >= 2.3 with `networkOpts.hostLoopback: false` (VZ without `user-v2`) to block guest access to Mac `127.0.0.1` services.
+- **Host path & network guardrails:** Host-side Python runs with `-I`, so that files in the project are never imported as modules. Both `vault` and `ai-tmp` refuse to mount or copy `/`, `~` or any folder above it, `/System`, `~/Library` (except folders below `Mobile Documents` and `CloudStorage`), credential folders (`~/.ssh`, `~/.aws`, `~/.gnupg` and others), the vault volume, bundle and Lima folder, or any directory containing `services.json` or a link to it (or when it has a hard link). Persistent VMs enforce Lima >= 2.3 with `networkOpts.hostLoopback: false` (VZ without `user-v2`) to block guest access to Mac `127.0.0.1` services.
 
 ### 3. Per-Project VM Isolation & Socket Path Budget
 - Each project gets its own cloned Lima VM named `p-<slug>-<4-char-hash>` (Linux) or `m-<slug>-<4-char-hash>` (macOS, max 21 chars), cloned copy-on-write from a stopped golden template (`vault-base` with **Rosetta `x86_64`**, or `vault-base-macos`). Both golden template names are reserved.
