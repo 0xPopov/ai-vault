@@ -429,6 +429,37 @@ def check_idle(folder):
         one.actions.close()
 
 
+def check_parser_limits(folder):
+    """High-ratio gzip bombs and unbounded SSE tool-call fragments stop cleanly at caps."""
+    import gzip
+
+    log_path = folder / "limits.jsonl"
+    rec = activity.Recorder(str(log_path), [])
+    # 1. Gzip bomb stops decompressing as soon as MAX_PARSE_BYTES is exceeded.
+    ex = rec.exchange("anthropic", {}, b"{}")
+    ex.response(200, {"Content-Encoding": "gzip", "Content-Type": "application/json"})
+    bomb = gzip.compress(b"a" * (activity.MAX_PARSE_BYTES * 8))
+    started = time.monotonic()
+    ex.feed(bomb)
+    assert ex.unread and not ex._buffer and time.monotonic() - started < 2.0
+
+    # 2. SSE streaming _calls caps both total fragment bytes and concurrent entries.
+    ex2 = rec.exchange("anthropic", {}, b"{}")
+    ex2.response(200, {"Content-Type": "text/event-stream"})
+    ex2.feed(b'data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"1","name":"bash"}}\n')
+    chunk = b'data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"' + b"x" * 16384 + b'"}}\n'
+    for _ in range(80):
+        ex2.feed(chunk)
+    assert ex2.unread and not ex2._calls and ex2._call_bytes == 0
+
+    ex3 = rec.exchange("anthropic", {}, b"{}")
+    ex3.response(200, {"Content-Type": "text/event-stream"})
+    for idx in range(activity.MAX_PENDING_CALLS + 5):
+        line = f'data: {{"type":"content_block_start","index":{idx},"content_block":{{"type":"tool_use","id":"{idx}","name":"bash"}}}}\n'.encode()
+        ex3.feed(line)
+    assert ex3.unread and not ex3._calls
+
+
 mock = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
 threading.Thread(target=mock.serve_forever, daemon=True).start()
 with tempfile.TemporaryDirectory() as temporary:
@@ -436,6 +467,7 @@ with tempfile.TemporaryDirectory() as temporary:
     vault.mkdir()
     check_text()
     check_answers()
+    check_parser_limits(Path(temporary).resolve())
     recorded = check_proxy(vault, mock)
     check_ollama(vault, mock)
     check_log_failure(mock)

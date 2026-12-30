@@ -253,6 +253,10 @@ class Recorder:
             self.event("result", n=number, ok=ok)
 
 
+MAX_CALL_BUFFER_BYTES = 1024 * 1024
+MAX_PENDING_CALLS = 64
+
+
 class Exchange:
     """One request to an AI provider and its answer, read while it streams past."""
 
@@ -266,6 +270,7 @@ class Exchange:
         self.tokens = {}
         self.unread = False
         self._calls = {}  # calls that arrive in pieces
+        self._call_bytes = 0
         self._buffer = bytearray()
         self._searched = 0
         self._skip_line = False
@@ -315,7 +320,7 @@ class Exchange:
             if self._decoder is None:
                 self._text(chunk)
                 return
-            while chunk:
+            while chunk and not self.unread:
                 text = self._decoder.decompress(chunk, 1024 * 1024)
                 self._text(text)
                 chunk = self._decoder.unconsumed_tail
@@ -359,6 +364,18 @@ class Exchange:
         if name:
             self.recorder.call(call_id, name, arguments, self.agent)
 
+    def _append_call_piece(self, entry, piece):
+        piece_str = str(piece)
+        if not piece_str:
+            return
+        if self._call_bytes + len(piece_str) > MAX_CALL_BUFFER_BYTES:
+            self.unread = True
+            self._calls.clear()
+            self._call_bytes = 0
+            return
+        self._call_bytes += len(piece_str)
+        entry[2].append(piece_str)
+
     def _usage(self, usage):
         if not isinstance(usage, dict):
             return
@@ -391,11 +408,16 @@ class Exchange:
         elif kind == "content_block_start":
             block = item.get("content_block") or {}
             if block.get("type") in ("tool_use", "server_tool_use"):
+                if len(self._calls) >= MAX_PENDING_CALLS and item.get("index") not in self._calls:
+                    self.unread = True
+                    self._calls.clear()
+                    self._call_bytes = 0
+                    return
                 self._calls[item.get("index")] = [block.get("id"), block.get("name"), [], block.get("input")]
         elif kind == "content_block_delta":
             delta = item.get("delta") or {}
             if delta.get("type") == "input_json_delta" and item.get("index") in self._calls:
-                self._calls[item["index"]][2].append(str(delta.get("partial_json", "")))
+                self._append_call_piece(self._calls[item["index"]], delta.get("partial_json", ""))
         elif kind == "content_block_stop":
             self._complete(item.get("index"))
         elif kind == "message_delta":
@@ -428,11 +450,16 @@ class Exchange:
                     self._call(call.get("id"), function.get("name"), function.get("arguments"))
                 for call in (choice.get("delta") or {}).get("tool_calls") or []:
                     function = call.get("function") or {}
-                    entry = self._calls.setdefault(
-                        ("chat", choice.get("index"), call.get("index")), [None, None, [], None])
+                    call_key = ("chat", choice.get("index"), call.get("index"))
+                    if call_key not in self._calls and len(self._calls) >= MAX_PENDING_CALLS:
+                        self.unread = True
+                        self._calls.clear()
+                        self._call_bytes = 0
+                        return
+                    entry = self._calls.setdefault(call_key, [None, None, [], None])
                     entry[0] = entry[0] or call.get("id")
                     entry[1] = entry[1] or function.get("name")
-                    entry[2].append(function.get("arguments") or "")
+                    self._append_call_piece(entry, function.get("arguments") or "")
         # Gemini
         elif isinstance(item.get("candidates"), list) or "usageMetadata" in item:
             self.model = item.get("modelVersion") or self.model

@@ -161,4 +161,11 @@ grep -q 'delete-generic-password .*ai-sandbox:AI_VAULT_SERVICE_GITHUB' "$tmp/key
 USER=tester ai-keys list | grep -q '^my-api '
 reject_typo() { if USER=tester ai-keys set anthropc >/dev/null 2>&1; then exit 1; fi; }
 reject_typo
+# Invalid keys in services.json (globs, spaces, uppercase) are ignored by ai-keys list/set.
+print '{"my-api":{"url":"https://api.example.com","allow":["GET /a"]},"* bad":{"url":"https://api.example.com","allow":["GET /a"]}}' > "$AI_VAULT_SERVICES"
+USER=tester ai-keys list > "$tmp/list-out"
+grep -q '^my-api ' "$tmp/list-out" && ! grep -q 'bad' "$tmp/list-out" || { print -u2 'Invalid service key leaked into ai-keys list'; exit 1; }
+if print -r -- "token" | USER='bad"user' ai-keys set my-api >/dev/null 2>&1; then
+  print -u2 'Invalid USER accepted by ai-keys set'; exit 1
+fi
 print 'PASS: --github and --service pass only a session token and fail before entering the VM'

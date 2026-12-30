@@ -72,9 +72,11 @@ try:
 
     # Headers that can replace the checked path, host or method stay here.
     tricks = ["X-Original-URL", "X-Rewrite-URL", "X-Forwarded-Host", "X-Forwarded-Prefix", "Forwarded",
-              "X_HTTP_Method_Override", "X-HTTP-Method-Override"]
-    assert status("".join(f"{t}: /v1/files\r\n" for t in tricks) + "Content-Length: 2\r\n", b"{}") == 200
-    assert not {t.lower() for t in tricks} & received[-1][1], received[-1]
+              "X_HTTP_Method_Override", "X-HTTP-Method-Override", "Expect"]
+    assert status("".join(f"{t}: /v1/files\r\n" for t in tricks) +
+                  "Connection: X-Hop-One\r\nConnection: X-Hop-Two\r\nX-Hop-One: 1\r\nX-Hop-Two: 2\r\n" +
+                  "Content-Length: 2\r\n", b"{}") == 200
+    assert not ({t.lower() for t in tricks} | {"x-hop-one", "x-hop-two"}) & received[-1][1], received[-1]
 
     count = len(received)
     for headers, body, expected in (
@@ -91,7 +93,9 @@ try:
         assert status(headers, body) == expected, (headers, body)
     assert status(token="\xe9") == 401
     assert status(path="http://[") == 400
-    for path in ("/anthropic/v1/%252e%252e/files", "/anthropic/v1/messages%00", "/anthropic/v1/messages%0a"):
+    for path in ("/anthropic/v1/%252e%252e/files", "/anthropic/v1/messages%00", "/anthropic/v1/messages%0a",
+                 "/anthropic/v1/..;x/messages", "/anthropic/v1/messages%3bfoo",
+                 "/anthropic/v1/messages%3fx=1", "/anthropic/v1/messages%23frag"):
         assert status(path=path) == 403, path
     assert len(received) == count, "A rejected request reached the API"
 

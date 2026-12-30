@@ -268,6 +268,7 @@ STRIP_CLIENT_AUTH_HEADERS = frozenset(
         "x-api-key",
         "x-goog-api-key",
         "host",
+        "expect",
         # Some servers let these turn an allowed POST into another method.
         "x-http-method",
         "x-http-method-override",
@@ -358,8 +359,19 @@ def parse_upstream_override(spec_str: str) -> Tuple[str, str, int, bool]:
 
 
 def has_path_traversal(raw_path: str) -> bool:
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw_path):
+        return True
     lower = raw_path.lower()
-    if "%2e" in lower or "%2f" in lower or "%5c" in lower or "\\" in raw_path:
+    if (
+        "%2e" in lower
+        or "%2f" in lower
+        or "%5c" in lower
+        or "\\" in raw_path
+        or ";" in raw_path
+        or "%3b" in lower
+        or "%3f" in lower
+        or "%23" in lower
+    ):
         return True
     # Double encoding (%252e) and control characters: the upstream may decode once more than we do.
     if "%25" in lower or re.search(r"%[01][0-9a-f]|%7f", lower):
@@ -461,32 +473,40 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
         self._send_json(code, payload)
 
     def _extract_client_token(
-        self, query_params: List[Tuple[str, str]]
+        self, query_params: List[Tuple[str, str]], prov_name: str, cap_token: str
     ) -> Tuple[Optional[str], List[Tuple[str, str]]]:
         """Extract capability token from headers or Gemini ?key= query param."""
+        header_token: Optional[str] = None
+        x_api_key = self.headers.get("x-api-key")
+        if x_api_key:
+            header_token = x_api_key.strip()
+        else:
+            x_goog_key = self.headers.get("x-goog-api-key")
+            if x_goog_key:
+                header_token = x_goog_key.strip()
+            else:
+                auth = self.headers.get("Authorization")
+                if auth:
+                    parts = auth.strip().split(None, 1)
+                    if len(parts) == 2 and parts[0].lower() == "bearer":
+                        header_token = parts[1].strip()
+                    else:
+                        header_token = auth.strip()
+
+        cap_bytes = cap_token.encode("utf-8")
         filtered_query: List[Tuple[str, str]] = []
         query_token: Optional[str] = None
         for k, v in query_params:
             if k == "key":
                 query_token = v
-            else:
-                filtered_query.append((k, v))
+                if header_token is None or prov_name == "gemini" or hmac.compare_digest(
+                    v.encode("utf-8", "replace"), cap_bytes
+                ):
+                    continue
+            filtered_query.append((k, v))
 
-        x_api_key = self.headers.get("x-api-key")
-        if x_api_key:
-            return x_api_key.strip(), filtered_query
-
-        x_goog_key = self.headers.get("x-goog-api-key")
-        if x_goog_key:
-            return x_goog_key.strip(), filtered_query
-
-        auth = self.headers.get("Authorization")
-        if auth:
-            parts = auth.strip().split(None, 1)
-            if len(parts) == 2 and parts[0].lower() == "bearer":
-                return parts[1].strip(), filtered_query
-            return auth.strip(), filtered_query
-
+        if header_token is not None:
+            return header_token, filtered_query
         return query_token, filtered_query
 
     def _read_exact(self, size: int, chunks: List[bytes]) -> None:
@@ -557,8 +577,11 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
         except ValueError:
             raise RequestRejected(400, "invalid_url") from None
         raw_path = parsed.path
+        prov_hint = raw_path.lstrip("/").split("/", 1)[0]
 
-        client_token, filtered_query = self._extract_client_token(query_params)
+        client_token, filtered_query = self._extract_client_token(
+            query_params, prov_hint, server.cap_token
+        )
         # Bytes, because compare_digest raises on a str with non-ASCII characters.
         if not client_token or not hmac.compare_digest(
             client_token.encode("utf-8", "replace"), server.cap_token.encode("utf-8")
@@ -625,8 +648,8 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
 
         # Build clean upstream headers (strip guest auth + hop-by-hop)
         fwd_headers: Dict[str, str] = {}
-        conn_hdr = self.headers.get("Connection", "")
-        conn_tokens = {t.strip().lower() for t in conn_hdr.split(",") if t.strip()}
+        conn_hdrs = self.headers.get_all("Connection") or []
+        conn_tokens = {t.strip().lower() for h in conn_hdrs for t in h.split(",") if t.strip()}
         for k, v in self.headers.items():
             kl = k.lower()
             if is_stripped_header(k) or kl in conn_tokens:
@@ -680,9 +703,9 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                 exchange.response(resp.status, resp.headers)
             # Without the proxy's own Server and Date headers: the upstream sends them.
             self.send_response_only(resp.status, resp.reason)
-            resp_conn_hdr = resp.getheader("Connection", "")
+            resp_conn_hdrs = resp.headers.get_all("Connection") or []
             resp_conn_tokens = {
-                t.strip().lower() for t in resp_conn_hdr.split(",") if t.strip()
+                t.strip().lower() for h in resp_conn_hdrs for t in h.split(",") if t.strip()
             }
             has_content_length = False
             for k, v in resp.getheaders():
@@ -766,13 +789,20 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
 
 def stop_with(pid: int) -> None:
     """A closed terminal window ends the session's shell without its cleanup. Do not keep the keys then."""
+    queue = None
     try:
         queue = select.kqueue()
         queue.control([select.kevent(pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD, select.KQ_NOTE_EXIT)], 0)
         while not queue.control(None, 1):
             pass
-    except ProcessLookupError:
-        pass  # it is already gone
+    except OSError:
+        pass  # it is already gone or cannot be watched
+    finally:
+        if queue is not None:
+            try:
+                queue.close()
+            except OSError:
+                pass
     os.kill(os.getpid(), signal.SIGTERM)
 
 
@@ -850,9 +880,15 @@ def main() -> int:
     )
     try:
         services = load_services(args.github, args.service, services_file)
-        keys = json.load(sys.stdin) if args.keys_stdin else {
-            name: load_service_key(spec) for name, spec in services.items()
-        }
+        if args.keys_stdin:
+            keys = json.load(sys.stdin)
+            if not isinstance(keys, dict):
+                raise ValueError("--keys-stdin expects a JSON object mapping service names to keys")
+            for name in services:
+                if name not in keys or not isinstance(keys[name], str):
+                    raise ValueError(f"--keys-stdin is missing a string key for service '{name}'")
+        else:
+            keys = {name: load_service_key(spec) for name, spec in services.items()}
     except (OSError, ValueError) as exc:
         sys.stderr.write(f"[ai-proxy] Error: {exc}\n")
         return 1
@@ -864,10 +900,14 @@ def main() -> int:
     providers.update(services)
 
     secrets: Dict[str, str] = {}
+    redact_secrets: List[str] = []
     for prov_name, spec in providers.items():
         val = keys[prov_name] if prov_name in services else load_keychain_secret(spec.env_var)
+        if val:
+            redact_secrets.append(val)
         if val and spec.basic_user:
             val = base64.b64encode(f"{spec.basic_user}:{val}".encode()).decode()
+            redact_secrets.append(val)
         if val:
             secrets[prov_name] = val
 
@@ -895,7 +935,7 @@ def main() -> int:
         sys.dont_write_bytecode = True
         from ai_vault_activity import Recorder
 
-        activity = Recorder(args.activity_file, [cap_token, *secrets.values()])
+        activity = Recorder(args.activity_file, [cap_token, *redact_secrets])
 
     try:
         server = ProxyServer(
