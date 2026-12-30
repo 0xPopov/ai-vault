@@ -193,10 +193,43 @@ def check_machines(desk, folder):
     press(buttons, "key-set", "anthropic")
     command, secret = ran.pop()
     assert command[1:] == ["keys", "set", "anthropic"] and secret == "sk-test-0123456789\n"
+    desk.answer("sk-one\nsk-two")
+    assert "without line breaks" in press(buttons, "key-set", "anthropic", state="failed")["message"]
+    assert not ran
     press(buttons, "key-set", "anthropic; id", state="failed")
     desk.answer(None)
     press(buttons, "key-remove", "openai", state="cancelled")
     assert not ran
+    # _create fails cleanly if _attach returns False (instead of claiming success).
+    missing_vol = folder / "unattached-vol"
+    create_btn = actions.Actions(str(missing_vol), str(missing_vol / "lima"), str(folder / "unattached.sparsebundle"), lambda: [])
+    create_btn._run = lambda command, secret=None, show=True: (0, "")
+    create_btn._attach = lambda secret: False
+    desk.answer(SECRET, SECRET)
+    assert "could not unlock" in press(create_btn, "create", state="failed")["message"]
+    # Concurrent view() reads during rapid job completion never raise RuntimeError.
+    stop_poll = threading.Event()
+    errors = []
+
+    def poller():
+        while not stop_poll.is_set():
+            try:
+                snap = buttons.view()
+                if snap is not None:
+                    assert "ended" in snap
+            except Exception as exc:
+                errors.append(exc)
+
+    t = threading.Thread(target=poller, daemon=True)
+    t.start()
+    try:
+        for _ in range(25):
+            press(buttons, "upgrade")
+            ran.clear()
+    finally:
+        stop_poll.set()
+        t.join(timeout=5)
+    assert not errors, errors
 
 
 def check_terminal(desk, folder):
@@ -229,6 +262,15 @@ def check_terminal(desk, folder):
     desk.answer(str(project))
     assert "no pulled changes" in press(buttons, "terminal", "pull-apply", state="failed")["message"]
     (project / ".vault-pull-abc").mkdir()
+    desk.answer(str(project), "")
+    press(buttons, "terminal", "pull-apply")
+    line = next(line for line in script().splitlines() if line.startswith("vault-pull --apply "))
+    assert actions.shlex.split(line)[2] == str(project / ".vault-pull-abc")
+    # A sealed snapshot with receipt.json is preferred over a newer unsealed snapshot.
+    (project / ".vault-pull-abc" / "receipt.json").write_text("{}\n")
+    unsealed = project / ".vault-pull-zzz"
+    unsealed.mkdir()
+    os.utime(unsealed, (time.time() + 60, time.time() + 60))
     desk.answer(str(project), "")
     press(buttons, "terminal", "pull-apply")
     line = next(line for line in script().splitlines() if line.startswith("vault-pull --apply "))

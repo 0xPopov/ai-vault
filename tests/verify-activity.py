@@ -393,8 +393,12 @@ def check_sources():
     spec.loader.exec_module(module)
     with tempfile.TemporaryDirectory() as folder:
         module.make_demo(folder)
-        sessions = module.Log(Path(folder) / "activity").sessions()
+        log = module.Log(Path(folder) / "activity")
+        sessions = log.sessions()
         assert len(sessions) == 14 and sessions[0]["state"] == "running", len(sessions)
+        ev0, off0, more0 = log.read(sessions[0]["id"], 0)
+        ev_neg, off_neg, more_neg = log.read(sessions[0]["id"], -50)
+        assert (ev_neg, off_neg, more_neg) == (ev0, off0, more0) and off_neg > 0, (off_neg, off0)
 
 
 def check_idle(folder):

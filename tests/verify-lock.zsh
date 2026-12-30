@@ -48,3 +48,35 @@ ejected=0
 if vault-lock; then exit 1; fi
 (( second_stopped == 1 && ejected == 0 ))
 print 'PASS: a broken first VM does not prevent stopping the second VM'
+
+integer locked_once=0
+vault_rc=0
+vault() { return $vault_rc; }
+vault-lock() { locked_once=1; return 0; }
+limactl() { return 0; }
+
+# --help must not lock the vault
+locked_once=0 vault_rc=0
+vault-once --help
+(( locked_once == 0 ))
+
+# vault-once preserves non-zero vault exit status even when vault-lock succeeds
+locked_once=0 vault_rc=7
+rc=0
+vault-once || rc=$?
+(( rc == 7 && locked_once == 1 ))
+
+# vault-once leaves vault unlocked when another VM was already running beforehand
+limactl() {
+  if [[ "$1 $2" == 'list -q' ]]; then print other-vm
+  elif [[ "$1" == list ]]; then print Running
+  else return 1; fi
+}
+locked_once=0 vault_rc=0
+vault-once 2>/dev/null
+(( locked_once == 0 ))
+
+# _ai_vault_rsync_rsh safely quotes paths containing quotes and spaces
+rsh=$(_ai_vault_rsync_rsh "/tmp/it's \"quoted\" \$dir/ssh.config")
+[[ "$rsh" == "ssh -F '/tmp/it'\"'\"'s \"quoted\" \$dir/ssh.config'" ]]
+print 'PASS: vault-once guards --help/prior VMs/exit code and rsync -e quotes safely'

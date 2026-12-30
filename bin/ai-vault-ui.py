@@ -61,10 +61,11 @@ class Log:
 
     def read(self, session, offset, limit=MAX_REPLY_BYTES):
         """Complete lines from offset. Returns (events, next offset, more to read)."""
+        offset = max(0, offset)
         fd = os.open(self.path(session), os.O_RDONLY | os.O_NOFOLLOW)
         with os.fdopen(fd, "rb") as handle:
             size = os.fstat(fd).st_size
-            handle.seek(max(0, offset))
+            handle.seek(offset)
             data = handle.read(limit)
         data = data[: data.rfind(b"\n") + 1]
         events = []
@@ -496,6 +497,8 @@ def serve(args):
         null = os.open(os.devnull, os.O_RDWR)
         for fd in (0, 1, 2):
             os.dup2(null, fd)
+        if null > 2:
+            os.close(null)
     threading.Thread(target=server.stop_when_idle, daemon=True).start()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # also removes the sample data
     try:
