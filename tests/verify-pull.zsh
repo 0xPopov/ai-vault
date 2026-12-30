@@ -128,6 +128,9 @@ if vault-pull --apply "$tmp/stage3"; then exit 1; fi
 ln -s .git/hooks "$tmp/guest/metadata-link"
 if vault-pull --name test-vm "$tmp/stage4"; then exit 1; fi
 command unlink "$tmp/guest/metadata-link"
+ln -s .vaultignore "$tmp/guest/control-link"
+if vault-pull --name test-vm "$tmp/stage4b"; then exit 1; fi
+command unlink "$tmp/guest/control-link"
 mv "$tmp/guest/file" "$tmp/guest/File"
 vault-pull --name test-vm "$tmp/stage5"
 vault-pull --apply --delete "$tmp/stage5"

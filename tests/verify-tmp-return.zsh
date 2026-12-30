@@ -79,11 +79,36 @@ ai-tmp --no-proxy --copy > "$tmp/result"
 if (cd "$tmp/secrets" && grep -rl secret .) | grep -Fxf "$tmp/visible"; then print -u2 'FAIL: the guest received a secret'; exit 1; fi
 GUEST_FILE=$'a\033]0;hijack\007b' ai-tmp --no-proxy --copy > "$tmp/result" 2>&1
 grep -q hijack "$tmp/result" && ! grep -q $'\033' "$tmp/result" || { print -u2 'FAIL: raw terminal codes in the diff'; exit 1; }
-# Work in an excluded place is not applied, but it is not lost either.
+# Work in an excluded place is not applied, but it is not lost either (including APFS case variants).
 GUEST_FILE=.env ai-tmp --no-proxy --copy --apply > "$tmp/result"
 kept=$(sed -n 's/^Staged copy kept at: //p' "$tmp/result")
 [[ "$(cat .env)" == secret && "$(cat "$kept/.env")" == guest ]] || { print -u2 'FAIL: excluded guest file applied or lost'; exit 1; }
-print 'PASS: secrets stay on the host, file names are escaped, excluded guest files are kept but not applied'
+GUEST_FILE=.ENV ai-tmp --no-proxy --copy --apply > "$tmp/result"
+[[ "$(cat .env)" == secret ]] || { print -u2 'FAIL: uppercase .ENV overwrote host .env'; exit 1; }
+GUEST_FILE=.VAULTIGNORE ai-tmp --no-proxy --copy --apply > "$tmp/result"
+[[ "$(cat .vaultignore)" == private.txt ]] || { print -u2 'FAIL: uppercase .VAULTIGNORE overwrote host .vaultignore'; exit 1; }
+
+# Relative symlinks targeting .git and Unicode .git lookalikes are refused before --apply.
+container() {
+  while [[ "$1" != -v ]]; do shift; done
+  local stage="${2%:/workspace}"
+  print updated > "$stage/file"
+  if [[ -n "${EVIL_LINK:-}" ]]; then
+    ln -s "$EVIL_LINK" "$stage/link"
+  elif [[ -n "${EVIL_NAME:-}" ]]; then
+    print evil > "$stage/$EVIL_NAME"
+  fi
+}
+mkdir -p "$tmp/hardened/.git/hooks"
+cd "$tmp/hardened"
+print original > file
+rc=0
+EVIL_LINK=".git/hooks/pre-commit" ai-tmp --no-proxy --copy --apply > "$tmp/result" 2>&1 || rc=$?
+[[ $rc != 0 && "$(cat file)" == original && ! -L link ]] || { print -u2 'FAIL: relative .git symlink was applied'; exit 1; }
+rc=0
+EVIL_NAME=$'.\u200bgit' ai-tmp --no-proxy --copy --apply > "$tmp/result" 2>&1 || rc=$?
+[[ $rc != 0 && "$(cat file)" == original ]] || { print -u2 'FAIL: Unicode Cf .git lookalike was applied'; exit 1; }
+print 'PASS: secrets stay on the host, file names are escaped, excluded/dangerous guest files are blocked'
 
 container() { touch "$tmp/launched"; return 17; }
 cat > "$tmp/unsupported" <<'SH'

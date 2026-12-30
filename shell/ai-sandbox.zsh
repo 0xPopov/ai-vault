@@ -789,7 +789,7 @@ vault-pull() {
   local -a reply copy_filters
   _ai_vault_transfer_filters "$target_dir" || return 1
   copy_filters=(--no-specials --no-devices --safe-links --exclude='.git'
-    --exclude='.[gG][iI][tT]' --exclude='/.vaultignore' "${reply[@]}")
+    --exclude='.[gG][iI][tT]' --exclude='/.[vV][aA][uU][lL][tT][iI][gG][nN][oO][rR][eE]' "${reply[@]}")
   _ai_vault_check_safe_dir "$target_dir" "vault-pull" || return 1
   if (( apply )); then
     [[ -n "$dest_dir" ]] || { echo "--apply requires the reviewed staging directory." >&2; return 1; }
@@ -1048,7 +1048,7 @@ EOF
     _ai_vault_transfer_filters "$target_dir" || return 1
     copy_filters=("${reply[@]}")
     stage_dir="$(mktemp -d "${TMPDIR:-/tmp}/ai-tmp-copy.XXXXXX")" || return 1
-    _ai_vault_rsync -a "${copy_filters[@]}" "$target_dir/" "$stage_dir/" || { rm -rf "$stage_dir"; return 1; }
+    _ai_vault_rsync -a --safe-links --no-specials --no-devices "${copy_filters[@]}" "$target_dir/" "$stage_dir/" || { rm -rf "$stage_dir"; return 1; }
     mount_args=(-v "$stage_dir:/workspace" -w /workspace)
   fi
 
@@ -1115,7 +1115,7 @@ EOF
       # Names and links in the copy come from the guest. rsync escapes control characters and does not
       # follow links; `diff` does neither, so a file name could send commands to the terminal.
       local -a git_filters=(--safe-links --no-specials --no-devices --exclude='.git' --exclude='.[gG][iI][tT]')
-      local -a return_args=(-ac "${git_filters[@]}" --exclude='/.vaultignore' "${copy_filters[@]}" "$stage_dir/" "$target_dir/")
+      local -a return_args=(-ac "${git_filters[@]}" --exclude='/.[vV][aA][uU][lL][tT][iI][gG][nN][oO][rR][eE]' "${copy_filters[@]}" "$stage_dir/" "$target_dir/")
       if ! delta="$(_ai_vault_content_delta --delete "${return_args[@]:1}")" ||
          ! extra="$(_ai_vault_content_delta "${git_filters[@]}" "$stage_dir/" "$target_dir/")"; then
         (( run_status )) || run_status=1
@@ -1123,7 +1123,8 @@ EOF
       elif [[ -z "$delta$extra" ]]; then
         rm -rf "$stage_dir"
       elif (( apply_copy )); then
-        if _ai_vault_rsync "${return_args[@]}" &&
+        if python3 -I "$AI_VAULT_HOME/bin/ai-vault-stage.py" check-copy "$stage_dir" &&
+           _ai_vault_rsync "${return_args[@]}" &&
            extra="$(_ai_vault_content_delta "${git_filters[@]}" "$stage_dir/" "$target_dir/")"; then
           echo "Applied non-.git changes from ephemeral copy into $target_dir."
           if [[ -z "$extra" ]]; then
