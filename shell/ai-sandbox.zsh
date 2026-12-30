@@ -80,7 +80,8 @@ _ai_vault_contains() {
 }
 
 # Follow $1 like the kernel does. Sets REPLY to the file it opens and reply to the real folder of every
-# symbolic link on the way: whoever can write to one of these folders decides which file is opened.
+# symbolic link on the way, and of every folder left with "..", which could be replaced by a link: whoever
+# can write to one of these folders decides which file is opened.
 _ai_vault_follow() {
   local at="" part
   local -a todo=("${(@s:/:)1}")
@@ -92,7 +93,7 @@ _ai_vault_follow() {
     shift todo
     case "$part" in
       ''|.) continue ;;
-      ..) at="${at%/*}"; continue ;;
+      ..) at="${at%/*}"; reply+=("${at:-/}"); continue ;;
     esac
     if [[ -L "$at/$part" ]]; then
       (( links += 1 ))

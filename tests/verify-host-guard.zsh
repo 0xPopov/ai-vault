@@ -177,12 +177,19 @@ ln -s "$tmp/rules/services.json" "$HOME/code/chain/middle.json"      # a link to
 ln -s ../home/code/chain/middle.json "$tmp/links/services.json"
 ln -s "$HOME/code/dots/sub" "$tmp/links/sub"                         # .. after a link, as the kernel reads it
 ln -s loop "$tmp/links/loop"
+mkdir -p "$HOME/code/leaves/scripts" "$HOME/code/rules"              # the path enters the project and leaves with ..
+print '{}' > "$HOME/code/rules/services.json"
+ln -s "$HOME/code/leaves/scripts/../../rules/services.json" "$tmp/links/leaves.json"
 for mode in copy live; do
   AI_VAULT_SERVICES="$HOME/code/linked/services.json" refuses "$HOME/code/linked" $mode "$outside"
   AI_VAULT_SERVICES="$HOME/code/folder/rules/services.json" refuses "$HOME/code/folder" $mode "$outside"
   AI_VAULT_SERVICES="$tmp/links/services.json" refuses "$HOME/code/chain" $mode "$outside"
   AI_VAULT_SERVICES="$tmp/links/sub/../services.json" refuses "$HOME/code/dots" $mode "$outside"
   AI_VAULT_SERVICES="$tmp/links/loop" refuses "$HOME/code/app" $mode "$outside"
+  AI_VAULT_SERVICES="$HOME/code/leaves/scripts/../../rules/services.json" refuses "$HOME/code/leaves" $mode "$outside"
+  AI_VAULT_SERVICES="$tmp/links/leaves.json" refuses "$HOME/code/leaves" $mode "$outside"
+  # A guest cannot replace the project folder itself, so leaving directly from there is safe.
+  AI_VAULT_SERVICES="$HOME/code/leaves/../rules/services.json" allows "$HOME/code/leaves" $mode
   refuses "$tmp/rules" $mode "$outside"
   AI_VAULT_SERVICES="$tmp/rules/not-created-yet/services.json" refuses "$tmp/rules" $mode "$outside"
 done
