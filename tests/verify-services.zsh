@@ -168,4 +168,18 @@ grep -q '^my-api ' "$tmp/list-out" && ! grep -q 'bad' "$tmp/list-out" || { print
 if print -r -- "token" | USER='bad"user' ai-keys set my-api >/dev/null 2>&1; then
   print -u2 'Invalid USER accepted by ai-keys set'; exit 1
 fi
+# Without an account name, Keychain would match the items of every account and ai-proxy would not find the key.
+: > "$tmp/keychain"
+: > "$tmp/keychain-stdin"
+for no_user in USER= "-u USER"; do
+  for action in set rm; do
+    if print token | env ${=no_user} "$AI_VAULT_HOME/bin/ai-sandbox" keys $action my-api >/dev/null 2>"$tmp/err"; then
+      print -u2 "ai-keys $action worked without USER"; exit 1
+    fi
+    grep -q '^Nothing ' "$tmp/err" || { cat "$tmp/err" >&2; exit 1; }
+  done
+  env ${=no_user} "$AI_VAULT_HOME/bin/ai-sandbox" keys list > "$tmp/list-out"
+  grep -q '^my-api .*not set$' "$tmp/list-out"
+done
+[[ ! -s "$tmp/keychain" && ! -s "$tmp/keychain-stdin" ]] || { print -u2 'Keychain was used without USER'; exit 1; }
 print 'PASS: --github and --service pass only a session token and fail before entering the VM'

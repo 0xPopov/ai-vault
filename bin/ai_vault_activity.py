@@ -266,6 +266,11 @@ def text_size(value):
     return len(text.encode("utf-8", "surrogatepass"))
 
 
+def call_index(value):
+    """The index of a call as part of a key. A list or object cannot be one, but must not hide its call."""
+    return value if value is None or isinstance(value, (int, float, str)) else json.dumps(value)
+
+
 class Exchange:
     """One request to an AI provider and its answer, read while it streams past."""
 
@@ -280,6 +285,7 @@ class Exchange:
         self.unread = False
         self._calls = {}  # calls that arrive in pieces: [id, name, pieces, input, bytes]
         self._call_bytes = 0  # held in _calls now, not in the whole answer
+        self._stopped = False  # over a limit for calls. unread can also be set for a complete answer
         self._buffer = bytearray()
         self._searched = 0
         self._skip_line = False
@@ -347,15 +353,14 @@ class Exchange:
             self._buffer += data
             return
         self._buffer += data
-        while True:
+        while not self.unread:
             end = self._buffer.find(b"\n", self._searched)
             if end < 0:
                 self._searched = len(self._buffer)
-                if self._searched > MAX_PARSE_BYTES:
-                    self._buffer.clear()
-                    self._searched = 0
-                    self._skip_line = self.unread = True
-                return
+                if self._searched <= MAX_PARSE_BYTES:
+                    return
+                self._skip_line = self.unread = True
+                break
             line = bytes(self._buffer[:end]).strip()
             del self._buffer[: end + 1]
             self._searched = 0
@@ -363,11 +368,16 @@ class Exchange:
                 self._skip_line = False
             elif line.startswith(b"data:") and line[5:].strip() not in (b"", b"[DONE]"):
                 self._document(line[5:])
+        # The rest is not read: nothing after a limit may be recorded as if nothing were missing.
+        self._buffer.clear()
+        self._searched = 0
 
     @quiet
     def _document(self, text):
         document = json.loads(text)
         for item in document if isinstance(document, list) else [document]:
+            if self._stopped:
+                return
             if isinstance(item, dict):
                 self._read_answer(item)
 
@@ -386,7 +396,7 @@ class Exchange:
     def _stop_calls(self):
         """Over a limit. Dropping the calls instead would let an agent hide them behind a flood."""
         self._flush_calls()
-        self.unread = True
+        self._stopped = self.unread = True
 
     def _flush_calls(self):
         for key in list(self._calls):
@@ -424,23 +434,23 @@ class Exchange:
         elif kind == "content_block_start":
             block = item.get("content_block") or {}
             if block.get("type") in ("tool_use", "server_tool_use"):
-                index = item.get("index")
+                index = call_index(item.get("index"))
                 self._complete(index)  # an index that is used again: record the call it held
                 if len(self._calls) >= MAX_STREAM_CALLS:
                     self._stop_calls()
                     return
                 entry = self._calls[index] = [block.get("id"), block.get("name"), [], block.get("input"), 0]
-                self._hold(entry, *entry[:2], entry[3])
+                self._hold(entry, index, *entry[:2], entry[3])
         elif kind == "content_block_delta":
             delta = item.get("delta") or {}
-            if delta.get("type") == "input_json_delta" and item.get("index") in self._calls:
-                entry = self._calls[item["index"]]
+            if delta.get("type") == "input_json_delta":
+                entry = self._calls.get(call_index(item.get("index")))
                 piece = str(delta.get("partial_json", ""))
-                if piece:
+                if entry and piece:
                     entry[2].append(piece)
                     self._hold(entry, piece)
         elif kind == "content_block_stop":
-            self._complete(item.get("index"))
+            self._complete(call_index(item.get("index")))
         elif kind == "message_delta":
             self._usage(item.get("usage"))
         elif kind == "message":
@@ -471,18 +481,25 @@ class Exchange:
                     self._call(call.get("id"), function.get("name"), function.get("arguments"))
                 for call in (choice.get("delta") or {}).get("tool_calls") or []:
                     function = call.get("function") or {}
-                    call_key = ("chat", choice.get("index"), call.get("index"))
-                    if call_key not in self._calls and len(self._calls) >= MAX_STREAM_CALLS:
-                        self._stop_calls()
-                        return
-                    entry = self._calls.setdefault(call_key, [None, None, [], None, 0])
-                    added = [str(function["arguments"])] if function.get("arguments") else []
-                    entry[2].extend(added)
+                    indexes = call_index(choice.get("index")), call_index(call.get("index"))
+                    call_key = ("chat", *indexes)
+                    pieces = [str(function["arguments"])] if function.get("arguments") else []
+                    added = list(pieces)
+                    entry = self._calls.get(call_key)
+                    if entry is None:
+                        if len(self._calls) >= MAX_STREAM_CALLS:
+                            self._stop_calls()
+                            return
+                        entry = self._calls[call_key] = [None, None, [], None, 0]
+                        added.extend(indexes)
+                    entry[2].extend(pieces)
                     for place, value in enumerate((call.get("id"), function.get("name"))):
                         if value and not entry[place]:
                             entry[place] = value
                             added.append(value)
                     self._hold(entry, *added)
+                    if self._stopped:
+                        return
         # Gemini
         elif isinstance(item.get("candidates"), list) or "usageMetadata" in item:
             self.model = item.get("modelVersion") or self.model

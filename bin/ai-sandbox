@@ -68,13 +68,14 @@ cmd_keys() {
         echo "Nothing saved: the key must be 1 to 1000 plain characters." >&2
         return 1
       fi
-      if [[ "${USER:-}" == *[\"\'\\[:space:][:cntrl:]]* || ! "$env_var" =~ ^[A-Z0-9_]+$ ]]; then
+      # An empty account matches the items of every account, and ai-proxy never reads one.
+      if [[ -z "${USER:-}" || "$USER" == *[\"\'\\[:space:][:cntrl:]]* || ! "$env_var" =~ ^[A-Z0-9_]+$ ]]; then
         echo "Nothing saved: invalid account or service identifier for Keychain." >&2
         return 1
       fi
-      printf 'add-generic-password -U -a "%s" -s "ai-sandbox:%s" -X %s\n' "${USER:-}" "$env_var" \
+      printf 'add-generic-password -U -a "%s" -s "ai-sandbox:%s" -X %s\n' "$USER" "$env_var" \
         "$(printf '%s' "$value" | od -An -v -tx1 | tr -d ' \n')" | security -i >/dev/null || true
-      if [[ "$(security find-generic-password -a "${USER:-}" -s "ai-sandbox:$env_var" -w)" != "$value" ]]; then
+      if [[ "$(security find-generic-password -a "$USER" -s "ai-sandbox:$env_var" -w)" != "$value" ]]; then
         echo "Keychain did not store the key correctly." >&2
         return 1
       fi
@@ -88,7 +89,11 @@ cmd_keys() {
       fi
       local env_var
       env_var="$(provider_to_env "$prov")"
-      security delete-generic-password -a "${USER:-}" -s "ai-sandbox:$env_var" >/dev/null 2>&1 || true
+      if [[ -z "${USER:-}" ]]; then
+        echo "Nothing removed: USER is not set, so the Keychain account is unknown." >&2
+        return 1
+      fi
+      security delete-generic-password -a "$USER" -s "ai-sandbox:$env_var" >/dev/null 2>&1 || true
       echo "Removed $prov key from macOS Keychain."
       ;;
     list|ls)
@@ -103,7 +108,7 @@ cmd_keys() {
         env_var="$(provider_to_env "$prov")"
         if [[ "$env_var" == AI_VAULT_SERVICE_* ]] && has_key_command "$prov"; then
           status_str="key_command (not checked)"
-        elif security find-generic-password -a "${USER:-}" -s "ai-sandbox:$env_var" >/dev/null 2>&1; then
+        elif [[ -n "${USER:-}" ]] && security find-generic-password -a "$USER" -s "ai-sandbox:$env_var" >/dev/null 2>&1; then
           status_str="configured (Keychain)"
         else
           status_str="not set"
