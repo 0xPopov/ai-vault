@@ -166,17 +166,20 @@ _ai_vault_protection() {
 }
 
 # Lima's default network is a program on the Mac: every connection of the guest is opened by the Lima
-# host process. In this sandbox, that process can only open connections to the Mac itself, and
-# hostLoopback=false keeps the guest away from those. Name lookups are closed too, because they can carry
-# data out. The guest cannot change any of this, and it needs no administrator rights.
+# host process. In this sandbox, that process can only open connections to one port: its own SSH forward
+# into the guest. "localhost" means every address of the Mac here, also the one in the local
+# network. With all ports open, the guest could reach SSH or file sharing of the Mac.
+# Name lookups are closed too, because they can carry data out. The guest cannot change any of this, and it
+# needs no administrator rights.
 _ai_vault_offline_profile='(version 1)
 (allow default)
 (deny network-outbound)
-(allow network-outbound (remote ip "localhost:*"))
+(allow network-outbound (remote ip "localhost:PORT"))
 (allow network-outbound (remote unix-socket))
 (deny network-outbound (literal "/private/var/run/mDNSResponder"))
 (deny mach-lookup (global-name "com.apple.dnssd.service"))'
-_ai_vault_offline_run() { /usr/bin/sandbox-exec -p "$_ai_vault_offline_profile" "$@"; }
+# $1 port, then the command
+_ai_vault_offline_run() { /usr/bin/sandbox-exec -p "${_ai_vault_offline_profile/PORT/$1}" "${@:2}"; }
 
 # Identifies the running Lima host process, so that a record of an earlier start never counts.
 _ai_vault_host_process() {
@@ -193,8 +196,12 @@ _ai_vault_is_offline() {
 
 # $1 VM, $2 whether to seal its network, $3 the VM configuration
 _ai_vault_start_vm() {
-  local vm="$1" record="$AI_VAULT_LIMA/$1/ai-vault-offline" now
+  local vm="$1" record="$AI_VAULT_LIMA/$1/ai-vault-offline" now port
   if (( ! $2 )); then
+    # If an earlier sealed start has set the port, let Lima choose it again.
+    if jq -e '(.config.ssh.localPort // 0) != 0' <<<"$3" >/dev/null; then
+      LIMA_HOME="$AI_VAULT_LIMA" limactl edit "$vm" --set '.ssh.localPort=0' --start=false >/dev/null || return 1
+    fi
     LIMA_HOME="$AI_VAULT_LIMA" limactl start "$vm" >/dev/null
     return
   fi
@@ -203,7 +210,10 @@ _ai_vault_start_vm() {
     echo "Network isolation needs Lima's default network, but $vm has another one. Remove 'networks' from its configuration." >&2
     return 1
   fi
-  LIMA_HOME="$AI_VAULT_LIMA" _ai_vault_offline_run limactl start "$vm" >/dev/null || return 1
+  # The sandbox needs the port before the start, so choose a free one here, each time.
+  port=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])') || return 1
+  LIMA_HOME="$AI_VAULT_LIMA" limactl edit "$vm" --set ".ssh.localPort=$port" --start=false >/dev/null || return 1
+  LIMA_HOME="$AI_VAULT_LIMA" _ai_vault_offline_run "$port" limactl start "$vm" >/dev/null || return 1
   now=$(_ai_vault_host_process "$vm") && print -r -- "$now" > "$record" && return 0
   echo "Could not confirm network isolation of $vm. It is stopped again." >&2
   LIMA_HOME="$AI_VAULT_LIMA" limactl stop "$vm" >/dev/null 2>&1
@@ -802,6 +812,7 @@ EOF
       echo "Starting '$vm_name' with a normal network: turning on network isolation will need a restart." >&2
       LIMA_HOME="$AI_VAULT_LIMA" limactl stop --force "$vm_name" >/dev/null 2>&1
       _ai_vault_session_state "$vm_name" "starting-0-$guard"
+      config=$(LIMA_HOME="$AI_VAULT_LIMA" limactl list --json "$vm_name")  # the sealed start has set the SSH port
       _ai_vault_start_vm "$vm_name" 0 "$config" || { _ai_vault_session_state "$vm_name" ""; return 1; }
     fi
     (( guard )) || _ai_vault_session_state "$vm_name" ""

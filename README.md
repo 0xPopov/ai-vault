@@ -209,7 +209,7 @@ The **Protection** page has two switches. Both are off by default. A protection 
 
 | Switch | On | What you give up |
 | --- | --- | --- |
-| **Network isolation** | The guest reaches only `ai-proxy`: AI services with a saved key, and services you allow with `--github` or `--service`. For `vault`, macOS keeps the Lima host process from opening other connections. `ai-tmp` uses a host-only network, which needs macOS 26. | `npm install`, `pip`, `git clone` and web pages in the guest. Install tools before you turn it on. |
+| **Network isolation** | The guest reaches only `ai-proxy`: AI services with a saved key, and services you allow with `--github` or `--service`. For `vault`, macOS keeps the Lima host process from opening other connections, also to SSH or file sharing on your Mac. `ai-tmp` uses a host-only network, which needs macOS 26. | `npm install`, `pip`, `git clone` and web pages in the guest. Install tools before you turn it on. |
 | **Live-mount guard** | The project is checked about every second. If a file changes that can make Git run a program on your Mac, the VM or container is stopped at once. The VM also stops when its last session ends. | `git push -u`, `git config` and installing hooks in the guest also end the session. Commit and branch as usual. |
 
 Allowed services can still carry data out, `ai-tmp` can reach programs on your Mac that listen on all interfaces, and the guard leaves a gap of about a second. For projects you do not trust, use `--copy`.

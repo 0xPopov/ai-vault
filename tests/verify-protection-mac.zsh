@@ -17,6 +17,7 @@ export AI_VAULT_SETTINGS="$(mktemp -d)/settings.json" AI_VAULT_ACTIVITY=off AI_V
 export AI_PROXY_KEY_ANTHROPIC_API_KEY=test-key-that-is-not-real
 vm="$("$root/bin/ai-sandbox" vm-name "$project")"
 cleanup() {
+  [[ -z "${listener:-}" ]] || kill "$listener" 2>/dev/null
   LIMA_HOME="$AI_VAULT_LIMA" limactl stop --force "$vm" >/dev/null 2>&1
   LIMA_HOME="$AI_VAULT_LIMA" limactl delete --force "$vm" >/dev/null 2>&1
   rm -rf "$project" "${AI_VAULT_SETTINGS:h}"
@@ -28,6 +29,15 @@ cd "$project" && git init -q
 switch() { print -r -- "{\"network_isolation\": $1, \"live_mount_guard\": $2}" > "$AI_VAULT_SETTINGS"; }
 vm_status() { LIMA_HOME="$AI_VAULT_LIMA" limactl list -f '{{.Status}}' "$vm" 2>/dev/null; }
 router="$(route -n get default 2>/dev/null | awk '/gateway:/{print $2}')"
+# A program on the Mac that listens on all addresses, like SSH or file sharing do.
+mac="$(ipconfig getifaddr "$(route -n get default 2>/dev/null | awk '/interface:/{print $2}')")"
+listener=""
+if [[ -n "$mac" ]]; then
+  python3 -I -c 'import socket, time; s = socket.socket(); s.bind(("0.0.0.0", 0)); s.listen(20); print(s.getsockname()[1], flush=True); time.sleep(3600)' > "$project/mac-port" &
+  listener=$!
+  for (( i = 0; i < 50; i++ )); do [[ ! -s "$project/mac-port" ]] || break; sleep 0.1; done
+  mac="$mac/$(<"$project/mac-port")"
+fi
 
 # Each line is "name OPEN" or "name closed". The same probe runs with the switch off, to show that it can say OPEN.
 cat > probe.sh <<'SH'
@@ -47,6 +57,7 @@ if [ -n "$1" ]; then
   for port in 80 443 53; do timeout 4 bash -c "exec 3<>/dev/tcp/$1/$port" 2>/dev/null && open=0; done
   say $open lan-router
 fi
+if [ -n "$2" ]; then timeout 4 bash -c "exec 3<>/dev/tcp/$2" 2>/dev/null; say $? mac-itself; fi
 base="${ANTHROPIC_BASE_URL%/anthropic}"
 curl -fs -m 8 -H "x-api-key: ${ANTHROPIC_API_KEY:-}" "$base/_health" | grep -q ok; say $? ai-proxy
 SH
@@ -55,7 +66,7 @@ judge() {  # $1 title, $2 output of the isolated probe, $3 output of the open pr
   local -a lines=("${(@f)2}")
   print -- "--- $1, switch off:"; print -r -- "$3"
   print -- "--- $1, switch on:";  print -r -- "$2"
-  for name in web-by-name web-by-address name-lookup dns-direct dns-gateway lan-router; do
+  for name in web-by-name web-by-address name-lookup dns-direct dns-gateway lan-router mac-itself; do
     line=${(M)lines:#$name *}  # unquoted: quotes would match the whole list as one line
     if [[ -z "$line" ]]; then skip "$1: $name was not tested"; continue; fi
     if [[ "$line" == *OPEN ]]; then fail "$1: $name is still open"
@@ -130,14 +141,14 @@ live_switch() {  # $1 vault or ai-tmp, $2 name on the page
 
 print "\n=== Vault VM: network isolation ==="
 switch false false
-off="$(vault bash probe.sh "$router" 2>"$project/err")" || { fail "VM with the switch off"; cat "$project/err"; }
+off="$(vault bash probe.sh "$router" "$mac" 2>"$project/err")" || { fail "VM with the switch off"; cat "$project/err"; }
 switch true false
 if vault true >"$project/err" 2>&1; then fail "a running open VM was accepted"; else
   grep -q 'started without it' "$project/err" && pass "a running open VM is refused" || { fail "refused for another reason"; cat "$project/err"; }
 fi
 page yes "$vm" network_isolation "warns about the open VM"
 vault-stop "$vm" >/dev/null 2>&1
-if on="$(vault bash probe.sh "$router" 2>"$project/err")"; then
+if on="$(vault bash probe.sh "$router" "$mac" 2>"$project/err")"; then
   judge "vault" "$on" "$off"
   page no "$vm" network_isolation "no warning about the isolated VM"
   live_switch vault "$vm"

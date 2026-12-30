@@ -16,16 +16,19 @@ export AI_VAULT_VOL="$tmp/volume" AI_VAULT_LIMA="$tmp/volume/lima" AI_VAULT_SETT
 mkdir "$tmp/config"
 switch() { print -r -- "{\"network_isolation\": $1, \"live_mount_guard\": $2}" > "$AI_VAULT_SETTINGS"; }
 fail() { print -u2 "FAIL: $1"; cat "$T/calls" "$T/out" >&2; exit 1; }
-_ai_vault_offline_run() { print offline >> "$T/calls"; "$@"; }
+[[ "$_ai_vault_offline_profile" == *'(remote ip "localhost:PORT")'* && "$_ai_vault_offline_profile" != *'localhost:*'* ]] ||
+  { print -u2 'FAIL: the sandbox allows more than one port of the Mac'; exit 1; }
+_ai_vault_offline_run() { print offline >> "$T/calls"; print -r -- "$1" > "$T/port"; shift; [[ -z "${SEAL_FAILS:-}" ]] && "$@"; }
 
 cat > "$tmp/bin/limactl" <<'SH'
 #!/bin/sh
 [ "$1" = list ] || [ "$1" = --version ] || echo "$1 $2" >> "$T/calls"
+case "$*" in *.ssh.localPort=*) echo "$*" | sed 's/.*localPort=\([0-9]*\).*/\1/' > "$T/ssh-port" ;; esac
 case "$1 $2" in
   '--version ') echo 'limactl version 2.3.1' ;;
   'list -q') echo test-vm ;;
   'list -f') cat "$T/state" ;;
-  'list --json') jq -nc --arg dir "$T/project" --arg state "$(cat "$T/state")" --argjson networks "${NETWORKS:-[]}" '.name="test-vm" | .status=$state | .config.os="Linux" | .config.vmType="vz" |
+  'list --json') jq -nc --arg dir "$T/project" --arg state "$(cat "$T/state")" --argjson networks "${NETWORKS:-[]}" --argjson port "$(cat "$T/ssh-port" 2>/dev/null || echo 0)" '.config.ssh.localPort=$port | .name="test-vm" | .status=$state | .config.os="Linux" | .config.vmType="vz" |
       .config.networkOpts.hostLoopback=false | .config.networks=$networks | .config.mounts=[{location:$dir}]' ;;
   start*) [ -z "${LOOK:-}" ] || { echo Running > "$T/state"; python3 "$T/look" > "$T/booting"; }; echo Running > "$T/state"; echo "${HOST_PID}" > "$AI_VAULT_LIMA/test-vm/ha.pid" ;;
   stop*) echo Stopped > "$T/state"; touch "$T/killed" ;;
@@ -61,6 +64,7 @@ print 'PASS: without switches nothing changes'
 switch true false; reset
 run true || fail 'isolated start'
 grep -qx offline "$T/calls" || fail 'start was not isolated'
+[[ "$(<"$T/port")" == <1024-65535> && "$(<"$T/port")" == "$(<"$T/ssh-port")" ]] || fail 'the sandbox allows another port than the SSH port of the VM'
 run true || fail 'second session in an isolated VM'
 kill $HOST_PID; sleep 300 & export HOST_PID=$!
 echo $HOST_PID > "$AI_VAULT_LIMA/test-vm/ha.pid"  # started again, by something else
@@ -69,6 +73,10 @@ grep -q 'was started without it' "$T/out" || fail 'no explanation'
 reset
 if NETWORKS='[{"vzNAT":true}]' run true; then fail 'second network accepted'; fi
 ! grep -q '^start' "$T/calls" || fail 'started with a second network'
+switch false false; reset
+run true || fail 'open start after a sealed one'
+[[ "$(<"$T/ssh-port")" == 0 ]] || fail 'the SSH port stays fixed without a seal'
+switch true false
 print 'PASS: isolated start, running open VM refused, other networks refused'
 
 # The default: sealed from the start, also while isolation is off.
@@ -85,6 +93,10 @@ switch false false; reset
 NETWORKS='[{"vzNAT":true}]' run true || fail 'a VM with its own network does not start while isolation is off'
 [[ "$(tail -2 "$T/calls")" == $'start test-vm\nshell --workdir' ]] && ! grep -q offline "$T/calls" || fail 'fallback'
 run true || fail 'running open VM refused although isolation is off'
+reset; echo 0 > "$T/ssh-port"
+SEAL_FAILS=1 run true || fail 'no normal start after a failed sealed one'
+grep -qx offline "$T/calls" && grep -q '^start' "$T/calls" || fail 'the fallback was not tested'
+[[ "$(<"$T/ssh-port")" == 0 ]] || fail 'the SSH port stays fixed after a failed sealed start'
 reset
 ai-tmp --no-proxy shell -c true > "$T/out" 2>&1 || fail 'ai-tmp'
 grep -q -- '--network ai-vault-isolated' "$T/calls" || fail 'ai-tmp is not sealed'
