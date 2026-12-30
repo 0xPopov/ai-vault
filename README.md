@@ -191,6 +191,17 @@ You can also open the **ai-vault** app with Spotlight or keep it in the Dock. `.
 
 ---
 
+### Protection Switches
+
+The **Protection** page has two switches. Both are off by default. A protection is active before the first command runs, or the session does not start. You can also switch while agents work: the live-mount guard follows at once, and a machine that was started with network isolation gets or loses web access within a second. That access goes through a proxy on your Mac (`HTTPS_PROXY`) and covers public internet addresses only, so `npm`, `pip`, `curl` and `git` over HTTPS work, but Git over SSH, `ping`, programs that ignore proxy settings and your local network need a restart of the machine. With `sudo`, use `sudo -E`. A switch is amber while a running VM or container does not match it: still open after you turn isolation on, or still blocked after you turn it off. A button stops that machine.
+
+| Switch | On | What you give up |
+| --- | --- | --- |
+| **Network isolation** | The guest reaches only `ai-proxy`: AI services with a saved key, and services you allow with `--github` or `--service`. For `vault`, macOS keeps the Lima host process from opening other connections. `ai-tmp` uses a host-only network, which needs macOS 26. | `npm install`, `pip`, `git clone` and web pages in the guest. Install tools before you turn it on. |
+| **Live-mount guard** | The project is checked about every second. If a file changes that can make Git run a program on your Mac, the VM or container is stopped at once. The VM also stops when its last session ends. | `git push -u`, `git config` and installing hooks in the guest also end the session. Commit and branch as usual. |
+
+Allowed services can still carry data out, `ai-tmp` can reach programs on your Mac that listen on all interfaces, and the guard leaves a gap of about a second. For projects you do not trust, use `--copy`.
+
 ## Copy Mode for Untrusted Repos (`--copy` + `vault-pull`)
 
 Live mounts let you edit files in your Mac IDE while the agent works (and `ai-vault` warns you at the end if a file changed that can make Git run a program on your Mac). For untrusted repos—or whenever you want **zero host mounts**—use **Copy Mode**:

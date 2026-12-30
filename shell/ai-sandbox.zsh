@@ -95,8 +95,16 @@ _ai_vault_check_safe_dir() {
   local -a linked=("$rules"(Nl+1))
   local parent="${rules:h}"
   while [[ "$parent" != / && ! "$parent" -ef "$dir" ]]; do parent="${parent:h}"; done
+  # The same goes for the protection switches: a guest must not turn them off.
+  local switches="${AI_VAULT_SETTINGS:-$HOME/.config/ai-vault/settings.json}"
+  switches="${switches:A}"
+  linked+=("$switches"(Nl+1))
+  if [[ "$parent" == / ]]; then
+    parent="${switches:h}"
+    while [[ "$parent" != / && ! "$parent" -ef "$dir" ]]; do parent="${parent:h}"; done
+  fi
   if [[ ${#linked} -gt 0 || "$parent" != / ]]; then
-    echo "Refusing to expose the service rules to $label: $rules must be outside the project and have no hard links." >&2
+    echo "Refusing to expose the service rules to $label: $rules and $switches must be outside the project and have no hard links." >&2
     return 1
   fi
 }
@@ -139,6 +147,162 @@ _ai_vault_git_warn() {
   echo "These files can run programs on your Mac. Inspect them before you, your editor or your prompt runs git there:" >&2
   print -rlu2 -- "  "${^changed[1,20]}
   (( ${#changed} <= 20 )) || echo "  ... and $(( ${#changed} - 20 )) more" >&2
+}
+
+# ---- Protection switches (the Protection page of vault-ui) ----
+
+# Sets REPLY to 1 or 0. A damaged file is an error, never "off".
+_ai_vault_protection() {
+  local file="${AI_VAULT_SETTINGS:-$HOME/.config/ai-vault/settings.json}" value
+  REPLY=0
+  [[ -e "$file" || -L "$file" ]] || return 0
+  value=$(jq -r --arg name "$1" 'if type != "object" then error("no object") else .[$name] end |
+    if . == null or . == false then 0 elif . == true then 1 else error("no switch") end' "$file" 2>/dev/null)
+  if [[ "$value" != [01] ]]; then
+    print -ru2 -- "Cannot read the protection switches in $file. Set them again on the Protection page of vault-ui."
+    return 1
+  fi
+  REPLY="$value"
+}
+
+# Lima's default network is a program on the Mac: every connection of the guest is opened by the Lima
+# host process. In this sandbox, that process can only open connections to the Mac itself, and
+# hostLoopback=false keeps the guest away from those. Name lookups are closed too, because they can carry
+# data out. The guest cannot change any of this, and it needs no administrator rights.
+_ai_vault_offline_profile='(version 1)
+(allow default)
+(deny network-outbound)
+(allow network-outbound (remote ip "localhost:*"))
+(allow network-outbound (remote unix-socket))
+(deny network-outbound (literal "/private/var/run/mDNSResponder"))
+(deny mach-lookup (global-name "com.apple.dnssd.service"))'
+_ai_vault_offline_run() { /usr/bin/sandbox-exec -p "$_ai_vault_offline_profile" "$@"; }
+
+# Identifies the running Lima host process, so that a record of an earlier start never counts.
+_ai_vault_host_process() {
+  local pid
+  pid=$(<"$AI_VAULT_LIMA/$1/ha.pid") 2>/dev/null || return 1
+  [[ "$pid" == <-> ]] || return 1
+  print -r -- "$pid $(TZ=UTC0 LC_ALL=C /bin/ps -o lstart= -p "$pid")"  # vault-ui compares the same text
+}
+
+_ai_vault_is_offline() {
+  local record="$AI_VAULT_LIMA/$1/ai-vault-offline" now
+  [[ -f "$record" ]] && now=$(_ai_vault_host_process "$1") && [[ "$(<"$record")" == "$now" ]]
+}
+
+# $1 VM, $2 whether network isolation is on, $3 the VM configuration
+_ai_vault_start_vm() {
+  local vm="$1" record="$AI_VAULT_LIMA/$1/ai-vault-offline" now
+  if (( ! $2 )); then
+    LIMA_HOME="$AI_VAULT_LIMA" limactl start "$vm" >/dev/null
+    return
+  fi
+  # Any other network does not go through the Lima host process.
+  if ! jq -e '(.config.networks // []) == []' <<<"$3" >/dev/null; then
+    echo "Network isolation needs Lima's default network, but $vm has another one. Remove 'networks' from its configuration." >&2
+    return 1
+  fi
+  LIMA_HOME="$AI_VAULT_LIMA" _ai_vault_offline_run limactl start "$vm" >/dev/null || return 1
+  now=$(_ai_vault_host_process "$vm") && print -r -- "$now" > "$record" && return 0
+  echo "Could not confirm network isolation of $vm. It is stopped again." >&2
+  LIMA_HOME="$AI_VAULT_LIMA" limactl stop "$vm" >/dev/null 2>&1
+  return 1
+}
+
+# A host-only network for ai-tmp. Containers on it reach the Mac, where the proxy listens, and nothing else.
+_ai_vault_tmp_network=ai-vault-isolated
+_ai_vault_tmp_network_ready() {
+  local info
+  if ! info=$(container network inspect "$_ai_vault_tmp_network" 2>/dev/null) || [[ "$(jq length <<<"$info" 2>/dev/null)" != 1 ]]; then
+    container network create --internal "$_ai_vault_tmp_network" >/dev/null || {
+      echo "Network isolation of ai-tmp needs macOS 26 and an Apple container version with 'network create --internal'." >&2
+      return 1
+    }
+    info=$(container network inspect "$_ai_vault_tmp_network") || return 1
+  fi
+  jq -e '[.. | objects | .mode? | strings] | length > 0 and all(. == "hostOnly")' <<<"$info" >/dev/null || {
+    echo "The container network $_ai_vault_tmp_network is not host-only. Delete it: container network delete $_ai_vault_tmp_network" >&2
+    return 1
+  }
+}
+
+# Watch the project while a session runs. $1 folder, $2 state before the session, $3 private folder,
+# then the command that stops the session. Sets REPLY to the process.
+_ai_vault_guard_start() {
+  local dir="$1" before="$2" work="$3"
+  shift 3
+  print -r -- "$before" | python3 -I "$AI_VAULT_HOME/bin/ai-vault-live-guard.py" "$dir" \
+    --stop-with-pid $$ --ready-file "$work/ready" -- "$@" >/dev/null 2>"$work/report" &
+  REPLY=$!
+  _ai_proxy_wait_ready "$work/ready" "$REPLY" && return 0
+  kill "$REPLY" 2>/dev/null
+  cat "$work/report" >&2
+  return 1
+}
+
+# The way out of an isolated guest. It opens and closes with the switch, during the session too.
+# $1 private folder, $2 address to listen on, $3 address of ai-proxy or nothing, then more options.
+# Sets reply to the process, the port and the variables that programs in the guest use to find it.
+_ai_vault_gate_start() {
+  local work="$1" address="$2" ai_proxy="$3" token port url name
+  shift 3
+  token="$(openssl rand -hex 24)"
+  AI_VAULT_GATE_TOKEN="$token" python3 -I "$AI_VAULT_HOME/bin/ai-vault-gate.py" --bind "$address" --ai-proxy "$ai_proxy" \
+    --stop-with-pid $$ --ready-file "$work/gate" "$@" >/dev/null 2>&1 &
+  reply=($!)
+  if ! _ai_proxy_wait_ready "$work/gate" "$reply[1]" || ! port="$(jq -er .port "$work/gate")"; then
+    kill "$reply[1]" 2>/dev/null
+    reply=()
+    echo "The web gate did not start: this session has no web access, also after network isolation is turned off." >&2
+    return 1
+  fi
+  url="http://vault:$token@$address:$port"
+  reply+=("$port" NODE_USE_ENV_PROXY=1)
+  for name in HTTP_PROXY HTTPS_PROXY http_proxy https_proxy; do reply+=("$name=$url"); done
+  for name in NO_PROXY no_proxy; do reply+=("$name=localhost,127.0.0.1,::1,$address"); done
+}
+
+# $1 process, $2 private folder. Says what happened if the guard ended the session or stopped working.
+_ai_vault_guard_end() {
+  if [[ ! -s "$2/report" ]]; then
+    if kill "$1" 2>/dev/null; then
+      wait "$1" 2>/dev/null || true  # it ends with a signal or code 3
+    else
+      echo "WARNING: the live-mount guard stopped working during this session." >&2
+    fi
+  fi
+  if [[ -s "$2/report" ]]; then
+    wait "$1" 2>/dev/null || true  # it ends with a signal or code 3
+    echo "" >&2
+    echo "LIVE-MOUNT GUARD" >&2
+    cat "$2/report" >&2
+  fi
+  rm -rf "$2"
+}
+
+# Each session has a file with its state, named after its shell. vault-ui reads them too:
+#   starting-<isolation>-<guard>  the VM starts with these switches, and no command has run yet
+#   open, guard                   a session without or with a live-mount guard, which follows its switch
+#   ... gate                      the session also has a web gate, which follows its switch
+_ai_vault_session_state() {
+  local folder="$AI_VAULT_LIMA/$1/ai-vault-sessions"
+  if [[ -z "$2" ]]; then rm -f "$folder/$$"; return 0; fi
+  [[ ! -d "${folder:h}" ]] || { mkdir -p "$folder" && print -r -- "$2" > "$folder/$$"; }
+}
+
+# Sessions that use a VM right now, so that the last one can stop it.
+_ai_vault_other_sessions() {
+  local file
+  for file in "$AI_VAULT_LIMA/$1/ai-vault-sessions"/<->(N); do
+    [[ "${file:t}" != "$$" ]] || continue
+    if kill -0 "${file:t}" 2>/dev/null; then
+      [[ "$(<"$file")" == starting-* ]] || return 0
+      continue
+    fi
+    rm -f "$file"
+  done
+  return 1
 }
 
 # Validate explicit VM names (<=23 chars keeps Lima socket path under macOS 104-byte limit)
@@ -580,7 +744,11 @@ EOF
     echo "VM '$vm_name' is broken: it no longer answers. Press Repair next to it in the ai-vault app, or run: vault-repair $vm_name" >&2
     return 1
   fi
-  local workspace config
+  local workspace config isolate guard REPLY
+  _ai_vault_protection network_isolation || return 1
+  isolate="$REPLY"
+  _ai_vault_protection live_mount_guard || return 1
+  guard=$(( REPLY && ! copy_mode ))
   config=$(LIMA_HOME="$AI_VAULT_LIMA" limactl list --json "$vm_name") || return 1
   workspace=$(_ai_vault_workspace "$vm_name" "$os" "$config") || return 1
   current_mount=$(jq -r '.config.mounts[0].location // empty' <<<"$config") || return 1
@@ -610,14 +778,23 @@ EOF
     fi
   fi
 
-  if [[ "$vm_status" != "Running" ]]; then
+  if [[ "$vm_status" == Running ]]; then
+    if _ai_vault_is_offline "$vm_name"; then
+      (( isolate )) || echo "'$vm_name' was started with network isolation. Web access works through ai-vault; for anything else, run: vault-stop $vm_name" >&2
+    elif (( isolate )); then
+      echo "Network isolation is on, but '$vm_name' was started without it. Run: vault-stop $vm_name, then try again." >&2
+      return 1
+    fi
+  else
     if (( copy_mode )); then
       LIMA_HOME="$AI_VAULT_LIMA" limactl edit "$vm_name" --mount-none --start=false >/dev/null || return 1
     else
       LIMA_HOME="$AI_VAULT_LIMA" limactl edit "$vm_name" --mount-only "${target_dir}:w" --start=false >/dev/null || return 1
     fi
     echo "Starting VM '$vm_name'..."
-    LIMA_HOME="$AI_VAULT_LIMA" limactl start "$vm_name" >/dev/null || return 1
+    _ai_vault_session_state "$vm_name" "starting-$isolate-$guard"
+    _ai_vault_start_vm "$vm_name" "$isolate" "$config" || { _ai_vault_session_state "$vm_name" ""; return 1; }
+    (( guard )) || _ai_vault_session_state "$vm_name" ""
   fi
 
   # In copy mode, rsync $PWD into /workspace inside the VM (zero host mounts!)
@@ -628,7 +805,7 @@ EOF
     _ai_vault_copy_workspace "$vm_name" "$target_dir" "$refresh_copy" "$workspace" || return 1
   fi
 
-  local REPLY activity=""
+  local activity=""
   _ai_vault_activity_start --where vault --vm "$vm_name" --os "$os" --mode "$access" --dir "$target_dir" \
     --proxy "$use_proxy" -- "$@"
   activity="$REPLY"
@@ -638,8 +815,8 @@ EOF
   if (( ! copy_mode )); then git_fp_before="$(_ai_vault_git_state "$target_dir" before)"; fi
 
   # Start host-side credential-injecting reverse proxy + SSH reverse tunnel
-  local proxy_pid="" tunnel_pid="" ready_file=""
-  local -a guest_env_args=()
+  local proxy_pid="" tunnel_pid="" ready_file="" proxy_port="" providers_csv="" gate_pid="" gate_dir=""
+  local -a guest_env_args=() gate_env=() forwards=() reply=()
   if (( use_proxy )); then
     local cap_token
     cap_token="ai_cap_$(openssl rand -hex 24)"
@@ -652,28 +829,10 @@ EOF
     service_keys=""
 
     if _ai_proxy_wait_ready "$ready_file" "$proxy_pid"; then
-      local proxy_port providers_csv
       proxy_port="$(jq -r '.port' "$ready_file")"
       providers_csv="$(jq -r '.providers | join(",")' "$ready_file")"
       if [[ -n "$providers_csv" ]]; then
-        # The first attempt can fail while a freshly booted guest is still settling.
-        local attempt
-        for attempt in 1 2 3 4 5; do
-          ssh -F "$ssh_cfg" \
-            -o ControlMaster=no -o ControlPath=none -o ExitOnForwardFailure=yes \
-            -N -R "127.0.0.1:${proxy_port}:127.0.0.1:${proxy_port}" "lima-${vm_name}" >/dev/null 2>&1 &
-          tunnel_pid=$!
-          sleep 0.25
-          kill -0 "$tunnel_pid" 2>/dev/null && break
-          tunnel_pid=""
-          sleep 1
-        done
-        if [[ -n "$tunnel_pid" ]]; then
-          local line
-          while IFS= read -r line; do
-            [[ -n "$line" ]] && guest_env_args+=("$line")
-          done < <(_ai_proxy_build_env_pairs "127.0.0.1" "$proxy_port" "$cap_token" "$providers_csv")
-        fi
+        forwards+=(-R "127.0.0.1:${proxy_port}:127.0.0.1:${proxy_port}")
       else
         kill "$proxy_pid" 2>/dev/null || true
         proxy_pid=""
@@ -681,6 +840,37 @@ EOF
     else
       kill "$proxy_pid" 2>/dev/null || true
       proxy_pid=""
+    fi
+  fi
+
+  if _ai_vault_is_offline "$vm_name" && gate_dir="$(mktemp -d "${TMPDIR:-/tmp}/ai-gate.XXXXXX")" &&
+     _ai_vault_gate_start "$gate_dir" 127.0.0.1 "${proxy_pid:+127.0.0.1:$proxy_port}"; then
+    gate_pid="$reply[1]"
+    forwards+=(-R "127.0.0.1:${reply[2]}:127.0.0.1:${reply[2]}")
+    gate_env=("${reply[@]:2}")
+  fi
+  if (( ${#forwards} )); then
+    # The first attempt can fail while a freshly booted guest is still settling.
+    local attempt
+    for attempt in 1 2 3 4 5; do
+      ssh -F "$ssh_cfg" \
+        -o ControlMaster=no -o ControlPath=none -o ExitOnForwardFailure=yes \
+        -N "${forwards[@]}" "lima-${vm_name}" >/dev/null 2>&1 &
+      tunnel_pid=$!
+      sleep 0.25
+      kill -0 "$tunnel_pid" 2>/dev/null && break
+      tunnel_pid=""
+      sleep 1
+    done
+    if [[ -n "$tunnel_pid" && -n "$proxy_pid" ]]; then
+      local line
+      while IFS= read -r line; do
+        [[ -n "$line" ]] && guest_env_args+=("$line")
+      done < <(_ai_proxy_build_env_pairs "127.0.0.1" "$proxy_port" "$cap_token" "$providers_csv")
+    fi
+    if [[ -z "$tunnel_pid" && -n "$gate_pid" ]]; then
+      kill "$gate_pid" 2>/dev/null
+      gate_pid="" gate_env=()
     fi
   fi
 
@@ -693,8 +883,37 @@ EOF
       echo "The proxy for --github/--service did not start." >&2
     fi
     rm -rf "${ready_file:h}"
+    [[ -z "$gate_dir" ]] || rm -rf "$gate_dir"
+    [[ -z "$gate_pid" ]] || kill "$gate_pid" "$tunnel_pid" 2>/dev/null
+    _ai_vault_session_state "$vm_name" ""
     _ai_vault_activity "$activity" end --status 1
     return 1
+  fi
+
+  guest_env_args+=("${gate_env[@]}")
+  local guard_pid="" guard_dir=""
+  _ai_vault_session_state "$vm_name" "open${gate_pid:+ gate}"
+  (( ! guard )) || _ai_vault_session_state "$vm_name" "starting-$isolate-$guard"
+  if (( ! copy_mode )); then  # also while its switch is off: it can be turned on during the session
+    # --force: a normal stop asks the guest, which is what we no longer trust at that moment.
+    if ! guard_dir="$(mktemp -d "${TMPDIR:-/tmp}/ai-guard.XXXXXX")" || ! _ai_vault_guard_start "$target_dir" "$git_fp_before" "$guard_dir" \
+        env LIMA_HOME="$AI_VAULT_LIMA" limactl stop --force "$vm_name"; then
+      [[ -n "$guard_dir" ]] && rm -rf "$guard_dir"
+      if (( guard )); then
+        echo "The live-mount guard did not start, so the session was not started either." >&2
+        [[ -n "$gate_pid" ]]   && kill "$gate_pid" 2>/dev/null
+        [[ -n "$gate_dir" ]]   && rm -rf "$gate_dir"
+        [[ -n "$tunnel_pid" ]] && kill "$tunnel_pid" 2>/dev/null
+        [[ -n "$proxy_pid" ]]  && kill "$proxy_pid" 2>/dev/null
+        [[ -n "$ready_file" ]] && rm -rf "${ready_file:h}"
+        _ai_vault_session_state "$vm_name" ""
+        _ai_vault_activity "$activity" end --status 1
+        return 1
+      fi
+    else
+      guard_pid="$REPLY"
+      _ai_vault_session_state "$vm_name" "guard${gate_pid:+ gate}"
+    fi
   fi
 
   # Enter the VM with guaranteed cleanup of proxy, tunnel, iTerm2 profile, and git-hook check
@@ -725,9 +944,24 @@ EOF
   } always {
     local session_status=$?
     _iterm_set_profile "$prev_profile"
+    [[ -n "$gate_pid" ]]   && kill "$gate_pid" 2>/dev/null || true
+    [[ -n "$gate_dir" ]]   && rm -rf "$gate_dir" 2>/dev/null || true
     [[ -n "$tunnel_pid" ]] && kill "$tunnel_pid" 2>/dev/null || true
     [[ -n "$proxy_pid" ]]  && kill "$proxy_pid" 2>/dev/null || true
     [[ -n "$ready_file" ]] && rm -rf "${ready_file:h}" 2>/dev/null || true
+
+    _ai_vault_session_state "$vm_name" ""
+    if [[ -n "$guard_pid" ]]; then
+      # Programs that the agent left running could still write to the folder, so the VM stops while the
+      # guard is watching. The check below then sees the final state.
+      _ai_vault_protection live_mount_guard 2>/dev/null || REPLY=1  # the switch can have changed
+      if (( REPLY )) && [[ ! -s "$guard_dir/report" ]] && ! _ai_vault_other_sessions "$vm_name"; then
+        echo "Stopping '$vm_name' (live-mount guard)..." >&2
+        LIMA_HOME="$AI_VAULT_LIMA" limactl stop "$vm_name" >/dev/null 2>&1 ||
+          echo "WARNING: '$vm_name' did not stop. Run: vault-stop $vm_name" >&2
+      fi
+      _ai_vault_guard_end "$guard_pid" "$guard_dir"
+    fi
 
     if (( copy_mode )); then
       echo ""
@@ -1030,7 +1264,13 @@ EOF
   done
 
   local target_dir="${PWD:A}"
-  local stage_dir="" git_fp_before=""
+  local stage_dir="" git_fp_before="" isolate guard REPLY
+  local container_name="ai-tmp-$$-$RANDOM" watched=none
+  local -a net_args=()
+  _ai_vault_protection network_isolation || return 1
+  isolate="$REPLY"
+  _ai_vault_protection live_mount_guard || return 1
+  guard=$(( REPLY && live_mount ))
 
   if (( live_mount && copy_mode )); then
     echo "Choose either '.' (live mount) or '--copy' (isolated copy), not both." >&2
@@ -1052,18 +1292,37 @@ EOF
     mount_args=(-v "$stage_dir:/workspace" -w /workspace)
   fi
 
-  local REPLY activity="" access=none
+  if (( isolate )); then
+    if ! _ai_vault_tmp_network_ready; then
+      [[ -z "$stage_dir" ]] || rm -rf "$stage_dir"
+      return 1
+    fi
+    net_args=(--network "$_ai_vault_tmp_network" --no-dns)
+  else
+    # no-aaaa: the container network has no IPv6 route, and its DNS relay fails on long IPv6 answers.
+    net_args=(--dns-option no-aaaa)
+  fi
+
+  local activity="" access=none
   (( ! live_mount )) || access=live
   (( ! copy_mode )) || access=copy
   _ai_vault_activity_start --where tmp --mode "$access" --dir "$target_dir" --proxy "$use_proxy" -- "${cmd[@]}" "$@"
   activity="$REPLY"
 
   # Start host-side credential-injecting reverse proxy (CIDR-restricted to container vmnet subnet)
-  local proxy_pid="" ready_file=""
-  local -a env_args=()
+  local proxy_pid="" ready_file="" proxy_port="" gate_pid="" gate_dir=""
+  local -a env_args=() reply=()
+  local bridge_ip bridge_subnet cap_token network=default
+  if (( use_proxy || isolate )); then
+    (( ! isolate )) || network="$_ai_vault_tmp_network"
+    if ! read -r bridge_ip bridge_subnet < <("$AI_VAULT_HOME/bin/ai-sandbox" container-net "$network"); then
+      echo "The address of the container network $network is not known." >&2
+      [[ -z "$stage_dir" ]] || rm -rf "$stage_dir"
+      _ai_vault_activity "$activity" end --status 1
+      return 1
+    fi
+  fi
   if (( use_proxy )); then
-    local bridge_ip bridge_subnet cap_token
-    read -r bridge_ip bridge_subnet < <("$AI_VAULT_HOME/bin/ai-sandbox" container-net)
     cap_token="ai_cap_$(openssl rand -hex 24)"
     ready_file="$(mktemp -d "${TMPDIR:-/tmp}/ai-proxy-tmp.XXXXXX")/ready" || return 1
 
@@ -1074,7 +1333,7 @@ EOF
     proxy_pid=$!
 
     if _ai_proxy_wait_ready "$ready_file" "$proxy_pid"; then
-      local proxy_port providers_csv line
+      local providers_csv line
       proxy_port="$(jq -r '.port' "$ready_file")"
       providers_csv="$(jq -r '.providers | join(",")' "$ready_file")"
       if [[ -n "$providers_csv" ]]; then
@@ -1091,21 +1350,51 @@ EOF
     fi
   fi
 
+  if (( isolate )) && gate_dir="$(mktemp -d "${TMPDIR:-/tmp}/ai-gate.XXXXXX")" &&
+     _ai_vault_gate_start "$gate_dir" "$bridge_ip" "${proxy_pid:+$bridge_ip:$proxy_port}" --allow-cidr "$bridge_subnet" --fallback-bind-any; then
+    gate_pid="$reply[1]"
+    local pair
+    for pair in "${reply[@]:2}"; do env_args+=(-e "$pair"); done
+  fi
+
   local -a tty_args=(-i)
   [[ -t 0 && -t 1 ]] && tty_args=(-it)
+
+  local guard_pid="" guard_dir=""
+  if (( live_mount )); then
+    if ! guard_dir="$(mktemp -d "${TMPDIR:-/tmp}/ai-guard.XXXXXX")" ||
+       ! _ai_vault_guard_start "$target_dir" "$git_fp_before" "$guard_dir" container kill "$container_name"; then
+      [[ -n "$guard_dir" ]] && rm -rf "$guard_dir"
+      watched=0
+      if (( guard )); then
+        echo "The live-mount guard did not start, so the session was not started either." >&2
+        [[ -n "$gate_pid" ]]   && kill "$gate_pid" 2>/dev/null
+        [[ -n "$gate_dir" ]]   && rm -rf "$gate_dir"
+        [[ -n "$proxy_pid" ]]  && kill "$proxy_pid" 2>/dev/null
+        [[ -n "$ready_file" ]] && rm -rf "${ready_file:h}"
+        _ai_vault_activity "$activity" end --status 1
+        return 1
+      fi
+    else
+      guard_pid="$REPLY" watched=1
+    fi
+  fi
 
   local run_status=0 prev_profile="${ITERM_PROFILE:-Default}"
   {
     _iterm_set_profile "AI Ephemeral"
-    # no-aaaa: the container network has no IPv6 route, and its DNS relay fails on long IPv6 answers.
-    container run --rm "${tty_args[@]}" --cpus "$AI_TMP_CPUS" --memory "$AI_TMP_MEMORY" --dns-option no-aaaa \
+    container run --rm --name "$container_name" "${tty_args[@]}" --cpus "$AI_TMP_CPUS" --memory "$AI_TMP_MEMORY" "${net_args[@]}" \
+      --label "ai-vault.isolated=$isolate" --label "ai-vault.guard=$watched" --label "ai-vault.gate=${gate_pid:+1}" \
       "${mount_args[@]}" "${env_args[@]}" \
       ai-ephemeral "${cmd[@]}" "$@" || run_status=$?
   } always {
     _iterm_set_profile "$prev_profile"
+    [[ -n "$gate_pid" ]]   && kill "$gate_pid" 2>/dev/null || true
+    [[ -n "$gate_dir" ]]   && rm -rf "$gate_dir" 2>/dev/null || true
     [[ -n "$proxy_pid" ]]  && kill "$proxy_pid" 2>/dev/null || true
     [[ -n "$ready_file" ]] && rm -rf "${ready_file:h}" 2>/dev/null || true
 
+    [[ -z "$guard_pid" ]] || _ai_vault_guard_end "$guard_pid" "$guard_dir"
     if (( live_mount )); then
       _ai_vault_git_warn "$target_dir" "$git_fp_before" "$(_ai_vault_git_state "$target_dir" after)" "$activity"
     fi
