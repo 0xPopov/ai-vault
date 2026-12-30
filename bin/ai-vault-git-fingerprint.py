@@ -7,6 +7,7 @@ bare repositories, and a .git that did not exist before. All content is untruste
 never follow a path out of the project, and never block on a FIFO or an endless device.
 """
 import hashlib
+import io
 import json
 import os
 import re
@@ -15,6 +16,7 @@ import sys
 import unicodedata
 
 MAX_FILE_BYTES = 16 * 1024 * 1024
+MAX_PATH = 4096  # No system opens a longer path.
 
 
 def normalize_name(name):
@@ -24,9 +26,19 @@ def normalize_name(name):
     ).rstrip(' .')
 
 
-CONFIG_HEADER = re.compile(r'\[([A-Za-z0-9.-]*)([ \t\r]+"(?:\\[^\n]|[^"\\\n])*")?\]')
+CONFIG_HEADER = re.compile(r'\[([A-Za-z0-9.-]*)(\]|[ \t\r]+")')
+CONFIG_QUOTED = re.compile(r'(?:[^"\\\n]+|\\[^\n]){1,1000}')
 CONFIG_KEY = re.compile(r'([A-Za-z][A-Za-z0-9-]*)[ \t]*(=?)')
 CONFIG_PLAIN = re.compile(r'[^ \t\r\n"\\#;]+')
+
+
+def skip(pattern, text, i):
+    """Index after all matches of pattern from i on. One "*" would need over 100 bytes per repetition."""
+    match = pattern.match(text, i)
+    while match:
+        i = match.end()
+        match = pattern.match(text, i)
+    return i
 
 
 def config_items(content):
@@ -48,8 +60,16 @@ def config_items(content):
             continue
         header = CONFIG_HEADER.match(text, i)
         if header:
-            section = header.group(1).lower() + ('.' if header.group(2) else '')
             i = header.end()
+            if header.group(2) == ']':
+                section = header.group(1).lower()
+                continue
+            i = skip(CONFIG_QUOTED, text, i)
+            if text.startswith('"]', i):
+                section = header.group(1).lower() + '.'
+                i += 2
+            else:
+                i = text.index('\n', i)
             continue
         # A comment or a syntax error does not match either, and ends at the newline.
         item = CONFIG_KEY.match(text, i)
@@ -62,26 +82,26 @@ def config_items(content):
 
 def _config_values(text, i):
     """(values, index after the line). Only a backslash outside a comment continues the line."""
-    out = []
-    old = []  # Git before 2.45 turns every unquoted tab and CR into a space.
+    out = io.StringIO()
+    old = io.StringIO()  # Git before 2.45 turns every unquoted tab and CR into a space.
     keep = 0  # Length without trailing unquoted whitespace.
     quoted = False
     while i < len(text):
         plain = CONFIG_PLAIN.match(text, i)
         if plain:
-            out.append(plain.group())
-            old.append(plain.group())
+            out.write(plain.group())
+            old.write(plain.group())
             i = plain.end()
-            keep = len(out)
+            keep = out.tell()
             continue
         ch = text[i]
         i += 1
         if ch == '\n':
             break
         if not quoted and ch in ' \t\r':
-            if out:
-                out.append(ch)
-                old.append(' ')
+            if out.tell():
+                out.write(ch)
+                old.write(' ')
             continue
         if not quoted and ch in '#;':
             i = text.index('\n', i)
@@ -92,11 +112,10 @@ def _config_values(text, i):
             if ch == '\\' and i < len(text):
                 ch = {'n': '\n', 't': '\t', 'b': '\b', '\n': ''}.get(text[i], text[i])
                 i += 1
-            if ch:
-                out.append(ch)
-                old.append(ch)
-        keep = len(out)
-    return tuple(dict.fromkeys(_c_string(''.join(part[:keep])) for part in (out, old))), i
+            out.write(ch)
+            old.write(ch)
+        keep = out.tell()
+    return tuple(dict.fromkeys(_c_string(part.getvalue()[:keep]) for part in (out, old))), i
 
 
 def config_settings(content):
@@ -137,8 +156,9 @@ def pointer_targets(raw):
     return [target for target in dict.fromkeys(targets) if target]
 
 
-# The leading pattern of an attributes line, if Git accepts its quotes and escapes.
-QUOTED_PATTERN = re.compile(rb'"(?:[^"\\]|\\(?:[abfnrtv"\\]|[0-3][0-7][0-7]))*"')
+# Inside the quoted pattern of an attributes line: only the escapes that Git accepts.
+ATTRIBUTES_QUOTED = re.compile(rb'(?:[^"\\]+|\\(?:[abfnrtv"\\]|[0-3][0-7][0-7])){1,1000}')
+ATTRIBUTES_WORD = re.compile(rb'[^ \t\r]+')
 # Attributes that never select a driver. Any other bare word can be a macro that does.
 PLAIN_ATTRIBUTES = {
     b'text', b'crlf', b'eol', b'ident', b'binary', b'diff', b'merge', b'filter', b'whitespace', b'delta',
@@ -150,20 +170,21 @@ def selects_driver(content):
     """True if a .gitattributes file can select a filter, diff or merge program from the Git config."""
     if content.startswith(b'\xef\xbb\xbf'):
         content = content[3:]
-    for line in content.split(b'\n'):
+    for line in io.BytesIO(content):
         # Only these separate words: Git takes a form feed for a pattern.
-        line = line.strip(b' \t\r')
+        line = line.strip(b' \t\r\n')
         if not line or line.startswith(b'#'):
             continue
         if line.startswith(b'"'):
-            pattern = QUOTED_PATTERN.match(line)
-            if not pattern:
+            end = skip(ATTRIBUTES_QUOTED, line, 1)
+            if line[end:end + 1] != b'"':
                 return True
             # Git accepts "*.c"filter=x without a space after the quoted pattern.
-            words = re.split(rb'[ \t\r]+', line[pattern.end():])
+            end += 1
         else:
-            words = re.split(rb'[ \t\r]+', line)[1:]
-        for word in filter(None, words):
+            end = ATTRIBUTES_WORD.match(line).end()
+        for match in ATTRIBUTES_WORD.finditer(line, end):
+            word = match.group()
             if word.startswith((b'filter=', b'diff=', b'merge=')):
                 return True
             if (b'=' not in word and not word.startswith((b'-', b'!', b'linguist-', b'gitlab-'))
@@ -192,6 +213,7 @@ class Fingerprint:
     def __init__(self, root):
         self.root = os.path.realpath(root)
         self.entries = {}
+        self.steps = {}
         self.digests = {}
         self.settings = {}
         self.harmless = set()
@@ -206,23 +228,37 @@ class Fingerprint:
     def inside(self, path):
         return self.contains(os.path.realpath(path))
 
+    def resolve(self, path):
+        """os.path.realpath that also records every link in the project on the way.
+
+        Such a link selects the file even if it leads to one that is recorded anyway. Each step starts at
+        a real folder, so a long path takes linear time.
+        """
+        here = '/'
+        for match in re.finditer('[^/]+', path):
+            part = match.group()
+            if part == '.':
+                continue
+            if part == '..':
+                here = os.path.dirname(here)
+                continue
+            step = os.path.join(here, part)
+            if len(step) > MAX_PATH:
+                return '/'  # Outside every project.
+            if step not in self.steps:
+                link = os.path.islink(step)
+                self.steps[step] = os.path.realpath(step) if link else step
+                if link:
+                    self.add(step)
+            here = self.steps[step]
+        return here
+
     def locate(self, path):
         """path with its folder resolved, but not a link in its last part. ".." must not undo a link."""
         parent, base = os.path.split(path.rstrip('/'))
         if base in ('', '.', '..'):
-            return os.path.realpath(path)
-        return os.path.join(os.path.realpath(parent), base)
-
-    def exit_link(self, path):
-        """The link through which a path leaves the project, or None."""
-        here = '/'
-        for part in path.split('/'):
-            step = os.path.join(here, part)
-            real = os.path.realpath(step)
-            if self.contains(here) and not self.contains(real) and os.path.islink(step):
-                return step
-            here = real
-        return None
+            return self.resolve(path)
+        return os.path.join(self.resolve(parent), base)
 
     def identity(self, path):
         try:
@@ -258,13 +294,9 @@ class Fingerprint:
 
     def add(self, path, content=False):
         """Record one file or link, and the file a link leads to. Returns the content if asked for."""
-        located = self.locate(path)
-        if not self.contains(located):
-            link = self.exit_link(path)
-            if link:
-                self.add(link)
+        path = self.locate(path)
+        if not self.contains(path):
             return None
-        path = located
         name = os.path.relpath(path, self.root)
         if name in self.entries and not content:
             return None
@@ -307,12 +339,11 @@ class Fingerprint:
         located = self.locate(path)
         if located in self.tree_tops:
             return
-        if not self.inside(located):
-            self.add(path)
-            return
         self.tree_tops.add(located)
-        if os.path.islink(located) or not os.path.isdir(located):
+        if not self.inside(located) or os.path.islink(located) or not os.path.isdir(located):
             self.add(located)
+        if not self.inside(located):
+            return
         for parent, dirs, files in self.walk(located, self.trees):
             for name in files + [d for d in dirs if os.path.islink(os.path.join(parent, d))]:
                 if not name.endswith('.sample'):
@@ -320,10 +351,10 @@ class Fingerprint:
 
     def add_attributes(self, path):
         """Record an attributes file, unless it is readable and only has harmless attributes."""
-        located = self.locate(path)
-        if self.contains(located):
+        path = self.locate(path)
+        if self.contains(path):
             # A link is recorded: read refuses it.
-            loaded = self.read(located, self.harmless)
+            loaded = self.read(path, self.harmless)
             if loaded:
                 identity, content, size = loaded
                 if content is None:
@@ -341,22 +372,20 @@ class Fingerprint:
         worktrees = {worktree: None}
         programs = {}
         while pending:
-            path = pending.pop()
-            located = self.locate(path)
-            if located in names:
+            path = self.locate(pending.pop())
+            if path in names:
                 continue
-            identity = self.identity(located) if self.inside(located) else None
-            if identity is None:
+            names.add(path)
+            identity = self.identity(path) if self.inside(path) else None
+            if identity is None or identity in self.settings:
                 self.add(path)
-                continue
-            names.add(located)
-            if identity in self.settings:
-                self.add(located)
+                if identity is None:
+                    continue
             else:
-                content = self.add(located, content=True)
+                content = self.add(path, content=True)
                 self.settings[identity] = config_settings(content) if content else []
             # The same file read from another folder has other targets.
-            folder = os.path.dirname(located)
+            folder = os.path.dirname(path)
             if (identity, folder) in seen:
                 continue
             seen.add((identity, folder))
@@ -375,12 +404,9 @@ class Fingerprint:
 
     def add_git_dir(self, path, worktree):
         """Record the control files of one repository and everything it points to."""
-        if not self.inside(path):
-            self.add(path)
-            return
         # A relative hooksPath starts at the worktree, so each worktree of a repository counts.
-        path = os.path.realpath(path)
-        if (path, worktree) in self.git_dirs or not os.path.isdir(path):
+        path = self.resolve(path)
+        if (path, worktree) in self.git_dirs or not self.contains(path) or not os.path.isdir(path):
             return
         self.git_dirs.add((path, worktree))
         self.add_configs(path, worktree)

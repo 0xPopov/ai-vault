@@ -189,15 +189,17 @@ fi
 outside="$tmp/outside"
 mkdir -p "$outside/hooks" "$outside/sub"
 print x > "$outside/HEAD"; print x > "$outside/config"; print x > "$outside/hooks/pre-commit"; print x > "$outside/sub/HEAD"
-# finishes "name" "setup" ["change"]: the check ends in time, and reports the change if there is one.
+# finishes "name" "setup" ["change"]: the check ends in time without much memory, and reports the change.
 finishes() {
   local name="$1" before
   new_repo
   cd "$tmp/repo"
   eval "$2"
-  before=$(python3 -I -c 'import subprocess, sys
-print(subprocess.run([sys.executable, "-I", *sys.argv[1:]], timeout=30, check=True, stdout=subprocess.PIPE, text=True).stdout, end="")' \
-    "$root/bin/ai-vault-git-fingerprint.py" "$PWD" 2>/dev/null) || fail "too slow: $name"
+  before=$(python3 -I -c 'import resource, subprocess, sys
+print(subprocess.run([sys.executable, "-I", *sys.argv[1:]], timeout=30, check=True, stdout=subprocess.PIPE, text=True).stdout, end="")
+peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss // (1024 if sys.platform == "darwin" else 1)
+sys.exit(peak > 600 * 1024)' \
+    "$root/bin/ai-vault-git-fingerprint.py" "$PWD" 2>/dev/null) || fail "too slow or too much memory: $name"
   [[ -z "${3:-}" ]] && return
   eval "$3"
   [[ "$before" != "$(fingerprint "$PWD")" ]] || fail "not detected: $name"
@@ -225,6 +227,17 @@ open(\"big\", \"wb\").truncate(16 * 1024 * 1024)
 for i in range(3000):
     os.link(\"big\", f\".git/hooks/h{i}\")
     os.symlink(\"../../big\", f\".git/hooks/l{i}\")"' 'print x >> big'
+# repeated file start text end: almost 16 MiB, below the size limit.
+repeated() { python3 -I -c 'import sys
+name, start, text, end = [part.encode().decode("unicode_escape") for part in sys.argv[1:]]
+open(name, "w").write(start + text * (15 * 1024 * 1024 // len(text)) + end)' "$@"; }
+for text in a '\\"' '\\\\'; do
+  finishes "long quoted attributes pattern: $text" 'repeated .gitattributes "\"" "$text" "\" filter=x"' 'print x >> .gitattributes'
+  finishes "long quoted subsection: $text" 'mkdir tools/h; repeated .git/config "[a \"" "$text" "\"]\n[core]\nhooksPath=tools/h\n"' 'print x > tools/h/pre-commit'
+done
+finishes 'long config value'   'repeated .git/config "[core]\nhooksPath=a" "aa\t" ""' 'print x >> .git/config'
+finishes 'long missing path'   'repeated .git/config "[core]\nhooksPath=a" "/a" ""' 'print x >> .git/config'
+finishes 'long commondir'      'mkdir common; repeated .git/commondir .. /. /common' 'print x > common/config'
 
 # Quoted attribute patterns: a blank one is still the pattern, and so is a form feed.
 for line in '" " filter=evil' '" "filter=evil' $'"\t" filter=evil' '"  " mac' '"a\"b" diff=evil' '"a b" merge=evil' '"\q filter=evil" text' '"a filter=evil' $'\f filter=evil'; do
@@ -253,6 +266,26 @@ exits 'core.worktree'            'config $'\''[core]\n\tworktree = ../opt\n\thoo
 exits 'commondir'                'print ../opt > .git/commondir' 'ln -s "$outside" opt'
 exits 'gitdir'                   'print "gitdir: opt" > src/.git' 'ln -s "$outside" src/opt'
 exits '.git/info'                'true' 'ln -s "$outside" .git/info'
+traces 'link and ".." leave the project in hooksPath' 'mkdir -p a/b/link; config $'\''[core]\n\thooksPath = a/b/link/../outside/hooks\n'\' 'rmdir a/b/link; ln -s ../.. a/b/link'
+traces 'link and ".." leave the project in an include' 'mkdir -p a/b/link; config $'\''[include]\n\tpath = ../a/b/link/../outside/config\n'\' 'rmdir a/b/link; ln -s ../.. a/b/link'
+
+# A link inside the project selects the program, even if all its possible targets are recorded anyway.
+# retargets "name" "setup" ["folder below a and b that cur leads to"]
+retargets() {
+  traces "link used by $1" 'for d in a b; do
+    mkdir -p $d/.husky $d/.git; print x > $d/.husky/pre-commit; print "[core]" > $d/.git/config; print x > $d/.git/HEAD
+  done; ln -s a'"${3:-}"' cur; '"$2" "rm cur; ln -s b${3:-} cur"
+}
+retargets 'hooksPath'            'config $'\''[core]\n\thooksPath = cur/.husky\n'\'
+retargets 'hooksPath with a dot' 'config $'\''[core]\n\thooksPath = cur/.\n'\' /.husky
+retargets 'gitdir'               'print "gitdir: ../cur" > src/.git' /.git
+retargets 'folder of gitdir'     'print "gitdir: ../cur/.git" > src/.git'
+retargets 'commondir'            'print ../../../cur/.git > .git/worktrees/w/commondir'
+retargets 'include'              'config $'\''[include]\n\tpath = ../cur/.git/config\n'\'
+retargets 'core.worktree'        'config $'\''[core]\n\tworktree = ../cur\n\thooksPath = .husky\n'\'
+retargets 'attributesFile'       'print "*.c filter=x" | tee a/.gitattributes > b/.gitattributes; config $'\''[core]\n\tattributesFile = cur/.gitattributes\n'\'
+finishes 'links in a loop' 'ln -s loop loop; ln -s y x; ln -s x y; ln -s missing broken; print "gitdir: ../x/z" > src/.git; print ../broken/z > .git/commondir
+  config $'\''[core]\n\tworktree = ../y/..\n\thooksPath = loop/z/../h\n\tattributesFile = x\n[include]\n\tpath = ../loop\n\tpath = ../broken\n'\' 'rm loop; ln -s src loop'
 
 # core.worktree moves the start of relative paths, wherever it is set.
 for order in 'worktree = ../wt\n\thooksPath = own' 'hooksPath = own\n\tworktree = ../wt'; do
