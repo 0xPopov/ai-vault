@@ -448,6 +448,8 @@ PYCLEAN
   }
 }
 
+typeset -g _AI_VAULT_LAST_VM=""  # the VM that the last vault call used; empty when it stopped before that
+
 # ============================================================
 # 1. ENCRYPTED PERSISTENT VAULT VMs (Per-Project Lima + Rosetta)
 # ============================================================
@@ -466,6 +468,7 @@ vault() {
   local copy_mode=0 rebind=0 use_proxy=1 refresh_copy=0
   local mode="$AI_VAULT_MODE"
   local custom_name="" os=linux base=vault-base pull_os=""
+  _AI_VAULT_LAST_VM=""
 
   while (( $# > 0 )); do
     case "$1" in
@@ -616,6 +619,8 @@ EOF
     fi
   fi
 
+  # Not earlier: a running VM that was refused above belongs to another session.
+  _AI_VAULT_LAST_VM="$vm_name"
   if [[ "$vm_status" != "Running" ]]; then
     if (( copy_mode )); then
       LIMA_HOME="$AI_VAULT_LIMA" limactl edit "$vm_name" --mount-none --start=false >/dev/null || return 1
@@ -988,37 +993,60 @@ vault-lock() {
   fi
 }
 
-# Single-session convenience: unlock -> run -> lock when no other VMs remain
-vault-once() {
-  local arg
-  for arg in "$@"; do
-    case "$arg" in
-      --) break ;;
-      -h|--help) vault "$@"; return $? ;;
+# True when these vault arguments only show its help. Keep in step with the option parser of vault:
+# everything after the first word that is not an option belongs to the guest command.
+_ai_vault_wants_help() {
+  while (( $# > 0 )); do
+    case "$1" in
+      -h|--help) return 0 ;;
+      --copy|--refresh-copy|--shared|--project|--rebind|--no-proxy) shift ;;
+      --os)   [[ ${2:-} == linux || ${2:-} == macos ]] || return 1; shift 2 ;;
+      --name) [[ -n "${2:-}" ]] || return 1; shift 2 ;;
+      --github|--service) [[ -n "${2:-}" && "$2" != -* ]] || return 1; shift 2 ;;
+      *) return 1 ;;
     esac
   done
-  local -a prior_running=()
-  if [[ -d "$AI_VAULT_VOL" && -d "$AI_VAULT_LIMA" ]]; then
-    local name st
-    while IFS= read -r name; do
-      [[ -n "$name" ]] || continue
-      st=$(LIMA_HOME="$AI_VAULT_LIMA" limactl list -f '{{.Status}}' "$name" 2>/dev/null) || continue
-      [[ "$st" == Running ]] && prior_running+=("$name")
-    done < <(LIMA_HOME="$AI_VAULT_LIMA" limactl list -q 2>/dev/null)
+  return 1
+}
+
+# Single-session convenience: unlock -> run -> lock when no other VMs are running
+vault-once() {
+  if _ai_vault_wants_help "$@"; then
+    vault "$@"
+    return $?
   fi
   local rc=0 lock_rc=0
+  _AI_VAULT_LAST_VM=""
   vault "$@" || rc=$?
-  if (( ${#prior_running[@]} > 0 )); then
-    echo "Leaving AI Vault unlocked: other VMs were already running (${prior_running[*]})." >&2
+  [[ -d "$AI_VAULT_VOL" ]] || return $rc
+
+  # vault-lock stops every VM, so first make sure that only the VM of this session is running.
+  local name names st unknown=0
+  local -a others=()
+  if names=$(LIMA_HOME="$AI_VAULT_LIMA" limactl list -q); then
+    for name in ${(f)names}; do
+      [[ "$name" != "$_AI_VAULT_LAST_VM" ]] || continue
+      if ! st=$(LIMA_HOME="$AI_VAULT_LIMA" limactl list -f '{{.Status}}' "$name"); then
+        unknown=1
+      elif [[ "$st" == Running ]]; then
+        others+=("$name")
+      fi
+    done
+  else
+    unknown=1
+  fi
+  if (( ${#others} )); then
+    echo "Leaving AI Vault unlocked: other VMs are running (${others[*]})." >&2
     return $rc
   fi
-  if [[ -d "$AI_VAULT_VOL" ]]; then
+  if (( unknown )); then
+    echo "Leaving AI Vault unlocked: cannot determine which VMs are running. Run vault-lock to stop them all and lock." >&2
+    lock_rc=1
+  else
     vault-lock || lock_rc=$?
-    if (( rc == 0 )); then
-      return $lock_rc
-    fi
   fi
-  return $rc
+  (( rc == 0 )) || return $rc
+  return $lock_rc
 }
 
 # Initialize golden vault-base VM or upgrade OpenCode v2 across base + ai-ephemeral

@@ -110,6 +110,7 @@ class Actions:
         self._lock = threading.RLock()
         self._window = None  # the open macOS window
         self._keys = (0.0, {})
+        self._keys_gen = 0  # goes up when a job ends: an older look at the Keychain is out of date then
         self._scripts = None
         self._actions = {
             "create": self._create, "unlock": self._unlock, "lock": self._lock_vault, "setup-vm": self._setup_vm,
@@ -174,19 +175,19 @@ class Actions:
             message, state = f"Unexpected problem: {type(error).__name__}", "failed"
         with self._lock:
             self._keys = (0.0, {})
+            self._keys_gen += 1
             self.locking = False
             job["ended"] = activity.now_ms()
             job["message"] = message
             job["state"] = state
 
     def _ask(self, script, *texts):
-        with self._lock:
-            self.job["state"] = "asking"
         try:
             window = subprocess.Popen([OSASCRIPT, "-e", script, *texts], stdin=subprocess.DEVNULL,
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd="/")
-            with self._lock:
+            with self._lock:  # together: a question that shows as open can always be cancelled
                 self._window = window
+                self.job["state"] = "asking"
             answer, error = window.communicate()
             code = window.returncode
         finally:
@@ -380,6 +381,7 @@ class Actions:
     def _saved_keys(self):
         with self._lock:
             when, value = self._keys
+            generation = self._keys_gen
         if not when or time.monotonic() - when > KEY_CACHE_SECONDS:
             user = os.environ.get("USER") or getpass.getuser()
             value = {name: subprocess.run(  # without -w: only checks that it exists
@@ -387,7 +389,8 @@ class Actions:
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
                      for name, (_, service) in KEYS.items()}
             with self._lock:
-                self._keys = (time.monotonic(), value)
+                if generation == self._keys_gen:
+                    self._keys = (time.monotonic(), value)
         return dict(value)
 
     def _key_set(self, name):

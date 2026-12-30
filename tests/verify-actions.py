@@ -200,6 +200,36 @@ def check_machines(desk, folder):
     desk.answer(None)
     press(buttons, "key-remove", "openai", state="cancelled")
     assert not ran
+    # A question shows as open only once its window can be closed.
+    real_popen, launched = subprocess.Popen, []
+
+    def popen(*args, **options):
+        launched.append((buttons.view()["state"], buttons._window))
+        return real_popen(*args, **options)
+
+    desk.answer(None)
+    subprocess.Popen = popen
+    try:
+        press(buttons, "key-remove", "openai", state="cancelled")
+    finally:
+        subprocess.Popen = real_popen
+    assert launched == [("running", None)], launched
+    # A look at the Keychain that began before a job ended is not kept.
+    real_run = subprocess.run
+
+    def slow_look(*_, **__):
+        press(buttons, "upgrade")
+        return subprocess.CompletedProcess([], 1)
+
+    subprocess.run = slow_look
+    try:
+        assert not any(buttons._saved_keys().values())
+        assert buttons._keys == (0.0, {}), buttons._keys
+        subprocess.run = lambda *_, **__: subprocess.CompletedProcess([], 0)
+        assert all(buttons._saved_keys().values()) and all(buttons._keys[1].values())
+    finally:
+        subprocess.run = real_run
+    ran.clear()
     # _create fails cleanly if _attach returns False (instead of claiming success).
     missing_vol = folder / "unattached-vol"
     create_btn = actions.Actions(str(missing_vol), str(missing_vol / "lima"), str(folder / "unattached.sparsebundle"), lambda: [])
