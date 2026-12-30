@@ -82,23 +82,33 @@ ZSHRC="$HOME/.zshrc"
 touch "$ZSHRC"
 START_MARK="# >>> ai-vault >>>"
 END_MARK="# <<< ai-vault <<<"
-SOURCE_BLOCK="${START_MARK}
-source \"${REPO_ROOT}/shell/ai-sandbox.zsh\"
-${END_MARK}"
-
-if grep -Fq "$START_MARK" "$ZSHRC"; then
-  python3 -I - "$ZSHRC" "$START_MARK" "$END_MARK" "$SOURCE_BLOCK" <<'PY'
+python3 -I - "$ZSHRC" "$START_MARK" "$END_MARK" "${REPO_ROOT}/shell/ai-sandbox.zsh" <<'PY'
+import shlex
 import sys
-path, start, end, block = sys.argv[1:5]
-txt = open(path, "r", encoding="utf-8").read()
-s = txt.index(start)
-e = txt.index(end, s) + len(end)
-new_txt = txt[:s] + block + txt[e:]
-open(path, "w", encoding="utf-8").write(new_txt)
+
+path, start, end, script = sys.argv[1:5]
+block = f"{start}\nsource {shlex.quote(script)}\n{end}"
+with open(path, "r", encoding="utf-8") as f:
+    txt = f.read()
+
+s = txt.find(start)
+if s != -1:
+    e = txt.find(end, s + len(start))
+    if e == -1:
+        print(
+            f"Error: {path} contains '{start}' without a matching '{end}'. "
+            "Fix or remove the incomplete block and re-run ./install.sh.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    new_txt = txt[:s] + block + txt[e + len(end):]
+else:
+    sep = "" if not txt or txt.endswith("\n") else "\n"
+    new_txt = f"{txt}{sep}\n{block}\n"
+
+with open(path, "w", encoding="utf-8") as f:
+    f.write(new_txt)
 PY
-else
-  printf '\n%s\n' "$SOURCE_BLOCK" >> "$ZSHRC"
-fi
 
 echo ""
 echo "ai-vault installed successfully!"

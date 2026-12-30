@@ -51,9 +51,18 @@ _iterm_set_profile() {
   fi
 }
 
-# True if $2 is $1 or lies below it. -ef also matches paths typed in another letter case.
+# True if $2 is $1 or lies below it. -ef matches existing paths across symlinks and letter case;
+# lexical comparison also catches targets that do not exist yet (such as an unmounted vault).
 _ai_vault_contains() {
-  local inner="${2:A}"
+  [[ -n "${1:-}" && -n "${2:-}" ]] || return 1
+  local outer="${1:A}" inner="${2:A}"
+  local outer_low="${outer:l}" inner_low="${inner:l}"
+  [[ "$outer" == "/" ]] && return 0
+  if [[ "$inner" == "$outer" || "$inner" == "$outer"/* ||
+        "$inner_low" == "$outer_low" || "$inner_low" == "$outer_low"/* ]]; then
+    return 0
+  fi
+  [[ -e "$1" ]] || return 1
   until [[ "$inner" -ef "$1" ]]; do
     [[ "$inner" != / ]] || return 1
     inner="${inner:h}"
@@ -65,12 +74,14 @@ _ai_vault_contains() {
 _ai_vault_check_safe_dir() {
   local dir="$1" private unsafe=0
   local label="${2:-AI sandbox}"
-  if [[ "$dir" == "/" ]] || _ai_vault_contains "$dir" "$HOME" || _ai_vault_contains "$dir" "$AI_VAULT_VOL" ||
-     [[ "$dir" -ef "$HOME/Library" ]]; then
+  if [[ "$dir" == "/" ]] || _ai_vault_contains "$dir" "$HOME" ||
+     _ai_vault_contains "$dir" "$AI_VAULT_VOL" || _ai_vault_contains "$AI_VAULT_VOL" "$dir" ||
+     _ai_vault_contains "$dir" "$AI_VAULT_BUNDLE" || _ai_vault_contains "$AI_VAULT_BUNDLE" "$dir" ||
+     _ai_vault_contains "$HOME/Library" "$dir"; then
     unsafe=1
   fi
   for private in .ssh .aws .azure .gnupg .kube .docker .config/gcloud .config/gh .config/op Library/Keychains; do
-    if _ai_vault_contains "$HOME/$private" "$dir"; then unsafe=1; fi
+    if _ai_vault_contains "$HOME/$private" "$dir" || _ai_vault_contains "$dir" "$HOME/$private"; then unsafe=1; fi
   done
   if (( unsafe )); then
     print -ru2 -- "Refusing to expose ${(V)dir} into $label (host isolation guardrail). cd into a project directory first."
@@ -93,9 +104,7 @@ _ai_vault_check_safe_dir() {
   local rules="${AI_VAULT_SERVICES:-$HOME/.config/ai-vault/services.json}"
   rules="${rules:A}"
   local -a linked=("$rules"(Nl+1))
-  local parent="${rules:h}"
-  while [[ "$parent" != / && ! "$parent" -ef "$dir" ]]; do parent="${parent:h}"; done
-  if [[ ${#linked} -gt 0 || "$parent" != / ]]; then
+  if [[ ${#linked} -gt 0 ]] || _ai_vault_contains "$dir" "$rules" || _ai_vault_contains "$rules" "$dir"; then
     echo "Refusing to expose the service rules to $label: $rules must be outside the project and have no hard links." >&2
     return 1
   fi

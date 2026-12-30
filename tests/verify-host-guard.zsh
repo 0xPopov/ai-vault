@@ -97,9 +97,19 @@ print 'PASS: Git config, hooks, pointers, submodules and new repositories are wa
 
 # 3. Sensitive folders are refused, normal projects are not.
 refuses() { if _ai_vault_check_safe_dir "$1" test "${2:-copy}" 2>/dev/null; then fail "exposed $1 (${2:-copy})"; fi; }
-for dir in / "$HOME" "$tmp" "$HOME/.ssh" "$HOME/.ssh/keys" "$HOME/.aws" "$HOME/Library" "$HOME/Library/Keychains" "$AI_VAULT_VOL"; do
+mkdir -p "$HOME/Library/Application Support/demo" "$HOME/.config/myapp" "$HOME/.config/gh" "$tmp/bundles/my.sparsebundle/bands"
+for dir in / "$HOME" "$tmp" "$HOME/.ssh" "$HOME/.ssh/keys" "$HOME/.aws" \
+           "$HOME/Library" "$HOME/Library/Keychains" "$HOME/Library/Application Support" "$HOME/Library/Application Support/demo" \
+           "$HOME/.config" "$HOME/.config/gh" "$AI_VAULT_VOL" "$AI_VAULT_LIMA"; do
   refuses "$dir"
 done
+# Unmounted vault and its parent/descendants are still refused.
+AI_VAULT_VOL="$tmp/unmounted-vault" refuses "$tmp/unmounted-vault"
+AI_VAULT_VOL="$tmp/unmounted-vault" refuses "$tmp/unmounted-vault/lima"
+# The encrypted sparsebundle, its internals, and its parent are refused.
+AI_VAULT_BUNDLE="$tmp/bundles/my.sparsebundle" refuses "$tmp/bundles"
+AI_VAULT_BUNDLE="$tmp/bundles/my.sparsebundle" refuses "$tmp/bundles/my.sparsebundle"
+AI_VAULT_BUNDLE="$tmp/bundles/my.sparsebundle" refuses "$tmp/bundles/my.sparsebundle/bands"
 [[ ! -d "$HOME/.SSH" ]] || refuses "$HOME/.SSH"
 refuses "$root" live
 refuses "$root/shell" live
@@ -108,5 +118,26 @@ mkdir "$HOME/code/a:b"
 refuses "$HOME/code/a:b" live
 _ai_vault_check_safe_dir "$HOME/code/a:b" test copy
 _ai_vault_check_safe_dir "$HOME/code/app" test live
+_ai_vault_check_safe_dir "$HOME/.config/myapp" test copy
 _ai_vault_check_safe_dir "$root" test copy
-print 'PASS: credential folders, parents of home, the vault and the live installation are refused'
+
+# 4. install.sh quotes shell metacharacters safely in ~/.zshrc and rejects broken marker blocks.
+nasty="$tmp/it's \$(touch $tmp/pwned) \"here\""
+mkdir -p "$nasty/bin" "$nasty/shell" "$nasty/tests" "$tmp/inst-home" "$tmp/inst-bin"
+cp "$root/install.sh" "$nasty/install.sh"
+print 'export AI_VAULT_TEST_SOURCED=1' > "$nasty/shell/ai-sandbox.zsh"
+printf '#!/bin/sh\nexit 0\n' > "$nasty/bin/ai-sandbox"
+printf '#!/bin/sh\nexit 0\n' > "$nasty/bin/ai-proxy"
+printf '#!/bin/sh\nexit 0\n' > "$nasty/tests/verify.sh"
+printf '#!/bin/sh\nexit 0\n' > "$tmp/inst-bin/brew"
+printf '#!/bin/sh\nexit 0\n' > "$tmp/inst-bin/arch"
+chmod +x "$nasty/install.sh" "$nasty/bin/ai-sandbox" "$nasty/bin/ai-proxy" "$nasty/tests/verify.sh" "$tmp/inst-bin/brew" "$tmp/inst-bin/arch"
+HOME="$tmp/inst-home" PATH="$tmp/inst-bin:$PATH" bash "$nasty/install.sh" --skip-brew --skip-build </dev/null >/dev/null
+zsh -fc "HOME=\"$tmp/inst-home\"; source \"\$HOME/.zshrc\"; [[ \"\${AI_VAULT_TEST_SOURCED:-}\" == 1 ]]" || fail 'install.sh source block failed'
+[[ ! -e "$tmp/pwned" ]] || fail 'install.sh executed shell metacharacters in REPO_ROOT'
+printf '# >>> ai-vault >>>\nsource /old\n' > "$tmp/inst-home/.zshrc"
+if HOME="$tmp/inst-home" PATH="$tmp/inst-bin:$PATH" bash "$nasty/install.sh" --skip-brew --skip-build </dev/null >/dev/null 2>"$tmp/inst-err"; then
+  fail 'install.sh accepted an unterminated marker block'
+fi
+grep -Fq 'without a matching' "$tmp/inst-err" || fail 'install.sh gave an unexpected error for unterminated block'
+print 'PASS: credential folders, parents of home, the vault, the bundle, ~/Library subdirs and the live installation are refused'

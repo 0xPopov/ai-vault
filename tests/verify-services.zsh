@@ -5,9 +5,9 @@ source "${0:A:h:h}/shell/ai-sandbox.zsh"
 tmp=$(mktemp -d)
 tmp=${tmp:A}
 trap 'rm -rf "$tmp"' EXIT
-mkdir "$tmp/project" "$tmp/bin" "$tmp/run"
+mkdir -p "$tmp/project" "$tmp/bin" "$tmp/run" "$tmp/volume/lima"
 cd "$tmp/project"
-export AI_VAULT_VOL="$tmp" AI_VAULT_LIMA="$tmp/lima" AI_VAULT_MODE=project AI_VAULT_SERVICES="$tmp/services.json"
+export AI_VAULT_VOL="$tmp/volume" AI_VAULT_LIMA="$tmp/volume/lima" AI_VAULT_MODE=project AI_VAULT_SERVICES="$tmp/services.json"
 export USER= TMPDIR="$tmp/run" T="$tmp"  # An empty USER keeps the real Keychain out.
 export AI_VAULT_SERVICE_GITHUB=REAL ANTHROPIC_API_KEY=REAL AI_VAULT_SERVICE_MY_API=REAL
 print '{"my-api":{"url":"https://api.example.com","allow":["GET /a"]}}' > "$AI_VAULT_SERVICES"
