@@ -185,6 +185,140 @@ if print -r -- "$minor_only$out" | grep -qE '^  +$'; then
   fail 'the warning has a blank entry'
 fi
 
+# Folders of submodules and worktrees: a link is reported, and never followed out of the project or in a loop.
+outside="$tmp/outside"
+mkdir -p "$outside/hooks" "$outside/sub"
+print x > "$outside/HEAD"; print x > "$outside/config"; print x > "$outside/hooks/pre-commit"; print x > "$outside/sub/HEAD"
+# finishes "name" "setup" ["change"]: the check ends in time, and reports the change if there is one.
+finishes() {
+  local name="$1" before
+  new_repo
+  cd "$tmp/repo"
+  eval "$2"
+  before=$(python3 -I -c 'import subprocess, sys
+print(subprocess.run([sys.executable, "-I", *sys.argv[1:]], timeout=30, check=True, stdout=subprocess.PIPE, text=True).stdout, end="")' \
+    "$root/bin/ai-vault-git-fingerprint.py" "$PWD" 2>/dev/null) || fail "too slow: $name"
+  [[ -z "${3:-}" ]] && return
+  eval "$3"
+  [[ "$before" != "$(fingerprint "$PWD")" ]] || fail "not detected: $name"
+}
+for group in modules worktrees; do
+  traces "$group linked out of the project" 'rm -rf .git/$group' 'ln -s "$outside" .git/$group'
+  traces "folder in $group linked out of the project" 'true' 'ln -s "$outside" .git/$group/sub'
+  traces "$group replaced by a file" 'rm -rf .git/$group' 'print x > .git/$group'
+  finishes "$group linked to the root folder" 'rm -rf .git/$group; ln -s / .git/$group'
+  finishes "$group linked to its parents" 'rm -rf .git/$group; ln -s ../.. .git/$group; ln -s .. .git/loop' 'print x >> .git/config'
+done
+traces 'modules linked inside the project' 'mkdir -p mods/m; print x > mods/m/HEAD; print "[core]" > mods/m/config; rm -rf .git/modules; ln -s ../mods .git/modules' 'print x >> mods/m/config'
+
+# A large file is read once, however often and under however many names it is used.
+big() { python3 -I -c 'import sys
+line = sys.argv[1].encode() + b"\n"
+open(".git/config", "wb").write((b"[core]\n[include]\n" if sys.argv[1].startswith("path") else b"[core]\n") + line * (4 * 1024 * 1024 // len(line)))' "$1"; }
+finishes 'config that includes itself'     'big "path=config"' 'print x >> .git/config'
+finishes 'one include in many spellings' 'python3 -I -c "import sys
+open(\".git/config\", \"w\").write(\"[include]\\n\" + \"\".join(f\"path=x{i}/../config\\n\" for i in range(20000)) + \"#\" * 8000000)"' 'print x > .git/config'
+finishes 'config as its own hooks folder'  'big "hooksPath=.git/config"' 'print x >> .git/config'
+finishes 'config as its own attributes'    'big "attributesFile=.git/config"' 'print x >> .git/config'
+finishes 'many names for one file' 'python3 -I -c "import os
+open(\"big\", \"wb\").truncate(16 * 1024 * 1024)
+for i in range(3000):
+    os.link(\"big\", f\".git/hooks/h{i}\")
+    os.symlink(\"../../big\", f\".git/hooks/l{i}\")"' 'print x >> big'
+
+# Quoted attribute patterns: a blank one is still the pattern, and so is a form feed.
+for line in '" " filter=evil' '" "filter=evil' $'"\t" filter=evil' '"  " mac' '"a\"b" diff=evil' '"a b" merge=evil' '"\q filter=evil" text' '"a filter=evil' $'\f filter=evil'; do
+  detects "attributes: ${(V)line}" 'print -r -- "$line" > src/.gitattributes'
+done
+quiet_attributes $'"My File.txt" text\n"a\\"b c" -diff\n" " binary\n"\\303\\244 x" eol=lf'
+
+# Unquoted tabs and CRs: a space for Git before 2.45, kept since then.
+for odd kept in $'\t' $'\t'  $'\\\n\t' $'\t'  $'\r' $'\r'; do
+  for folder in 'my hooks' "my${kept}hooks"; do
+    traces "tab or CR in a value: ${(V)odd}" 'mkdir "$folder"; print x > "$folder/pre-commit"; config "[core]"$'\''\n\thooksPath = my'\''"$odd"$'\''hooks\t\n'\' 'print x >> "$folder/pre-commit"'
+  done
+done
+traces 'optional path' 'config $'\''[core]\n\thooksPath = :(optional)tools/h\n'\'
+traces 'subsection is not core' 'config $'\''[core]\n\tworktree = ../wt\n\thooksPath = own\n[core "x"]\n\tworktree = ../no\n'\''; mkdir -p wt/own; print x > wt/own/pre-commit' 'print x >> wt/own/pre-commit'
+
+# A configured path that becomes a link out of the project, at its end or on the way.
+exits() { traces "$1 becomes a link out of the project" "$2" "$3"; }
+exits 'hooksPath'                'config $'\''[core]\n\thooksPath = opt/h\n'\''; mkdir opt' 'ln -s "$outside/hooks" opt/h'
+exits 'folder of hooksPath'      'config $'\''[core]\n\thooksPath = opt/hooks\n'\' 'ln -s "$outside" opt'
+exits 'link used by hooksPath'   'config $'\''[core]\n\thooksPath = opt\n'\''; ln -s opt2 opt' 'ln -s "$outside/hooks" opt2'
+exits 'include'                  'config $'\''[include]\n\tpath = ../opt.gitconfig\n'\' 'ln -s "$outside/config" opt.gitconfig'
+exits 'folder of an include'     'config $'\''[include]\n\tpath = ../opt/config\n'\' 'ln -s "$outside" opt'
+exits 'attributesFile'           'config $'\''[core]\n\tattributesFile = opt\n'\' 'ln -s "$outside/config" opt'
+exits 'core.worktree'            'config $'\''[core]\n\tworktree = ../opt\n\thooksPath = hooks\n'\' 'ln -s "$outside" opt'
+exits 'commondir'                'print ../opt > .git/commondir' 'ln -s "$outside" opt'
+exits 'gitdir'                   'print "gitdir: opt" > src/.git' 'ln -s "$outside" src/opt'
+exits '.git/info'                'true' 'ln -s "$outside" .git/info'
+
+# core.worktree moves the start of relative paths, wherever it is set.
+for order in 'worktree = ../wt\n\thooksPath = own' 'hooksPath = own\n\tworktree = ../wt'; do
+  traces 'hooksPath with core.worktree' 'printf "[core]\n\t$order\n" > .git/config; mkdir -p wt/own; print x > wt/own/pre-commit' 'print x >> wt/own/pre-commit'
+done
+traces 'core.worktree in config.worktree' 'config $'\''[core]\n\thooksPath = own\n'\''; print "[core]\n\tworktree = ../wt" > .git/config.worktree; mkdir -p wt/own; print x > wt/own/pre-commit' 'print x >> wt/own/pre-commit'
+traces 'core.worktree in an include'      'config $'\''[core]\n\thooksPath = own\n[include]\n\tpath = inc\n'\''; print "[core]\n\tworktree = ../wt" > .git/inc; mkdir -p wt/own; print x > wt/own/pre-commit' 'print x >> wt/own/pre-commit'
+traces 'an include shared by two repositories' 'for m in a b; do mkdir -p .git/modules/$m w$m/own; print x > .git/modules/$m/HEAD; print x > w$m/own/pre-commit; print "[core]\n\tworktree = ../../../w$m\n[include]\n\tpath = ../../shared" > .git/modules/$m/config; done; print "[core]\n\thooksPath = own" > .git/shared' 'print x >> wb/own/pre-commit'
+for base in . wt; do
+  traces 'attributesFile' 'config $'\''[core]\n\tattributesFile = myattrs\n\tworktree = ../wt\n'\''; mkdir wt; print "* text=auto" > $base/myattrs' 'print "*.c filter=evil" >> $base/myattrs'
+done
+new_repo; cd "$tmp/repo"; config $'[core]\n\tattributesFile = myattrs\n'
+before=$(fingerprint "$PWD"); print '* text=auto' > myattrs
+[[ "$before" == "$(fingerprint "$PWD")" ]] || fail 'a harmless attributesFile was reported'
+
+# ".." after a linked folder starts at the real folder, so names are those of the real files.
+traces 'include through a linked .git' 'mkdir -p pkg deep/sub/gitdir; ln -s ../deep/sub/gitdir pkg/.git; print "[include]\n\tpath = ../inc.gitconfig" > deep/sub/gitdir/config; print "[core]" | tee pkg/inc.gitconfig > deep/sub/inc.gitconfig' 'print x >> deep/sub/inc.gitconfig'
+state=$(fingerprint "$PWD")
+[[ "$state" == *'"deep/sub/inc.gitconfig"'* && "$state" != *'"pkg/inc.gitconfig"'* ]] || fail 'a path through a linked folder has the wrong name'
+
+# A running guest can swap a file for a link after it was checked. It is never read through that link.
+new_repo
+cd "$tmp/repo"
+print secret > "$outside/secret"
+python3 -I -B - "$root/bin/ai-vault-git-fingerprint.py" "$PWD" "$outside/secret" <<'PY' || fail 'a swapped link was followed out of the project'
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location('guard', sys.argv[1])
+guard = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(guard)
+root, secret = os.path.realpath(sys.argv[2]), sys.argv[3]
+path = os.path.join(root, 'victim')
+opened, os_open = [], os.open
+def swap(name):
+    if name == path and not os.path.islink(path):
+        os.unlink(path)
+        os.symlink(secret, path)
+def racing_open(name, *args, **kwargs):
+    swap(name)
+    fd = os_open(name, *args, **kwargs)
+    opened.append(os.fstat(fd).st_ino)
+    return fd
+for method in ('add', 'add_attributes'):
+    if os.path.lexists(path):
+        os.unlink(path)
+    with open(path, 'w') as stream:
+        stream.write('*.c filter=x\n')
+    fingerprint = guard.Fingerprint(root)
+    os.open = racing_open
+    getattr(fingerprint, method)(path)
+    os.open = os_open
+    assert os.path.islink(path) and 'victim' in fingerprint.entries, method
+    assert os.stat(secret).st_ino not in opened, method
+PY
+
+# The 20 names that are shown: letter case does not matter, and only real attributes and husky files come last.
+shows() {
+  local flood="$1" wanted="$2" state='' i
+  for i in {10..40}; do state+="x  \"${flood//N/$i}\""$'\n'; done
+  [[ "$(_ai_vault_git_warn "$PWD" '' "${state}x  \"$wanted\"" 2>&1)" == *"\"$wanted\""* ]] || fail "$flood hides $wanted"
+}
+for flood in .HUSKY/hN aN/.GITATTRIBUTES a/.Husky/hN .husky/hN aN/.gitattributes; do
+  for wanted in .git/config z/.GIT/config .husky/x/.GIT/config '.husky/x/.git. /config' '.husky/x/.\u200bgit/config' evil.gitattributes foo.husky/pre-commit; do
+    shows "$flood" "$wanted"
+  done
+done
+
 # Normal work is quiet.
 new_repo
 cd "$tmp/repo"

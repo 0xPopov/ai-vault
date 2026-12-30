@@ -24,12 +24,15 @@ def normalize_name(name):
     ).rstrip(' .')
 
 
-CONFIG_HEADER = re.compile(r'\[([A-Za-z0-9.-]*)(?:[ \t\r]+"(?:\\[^\n]|[^"\\\n])*")?\]')
+CONFIG_HEADER = re.compile(r'\[([A-Za-z0-9.-]*)([ \t\r]+"(?:\\[^\n]|[^"\\\n])*")?\]')
 CONFIG_KEY = re.compile(r'([A-Za-z][A-Za-z0-9-]*)[ \t]*(=?)')
+CONFIG_PLAIN = re.compile(r'[^ \t\r\n"\\#;]+')
 
 
 def config_items(content):
-    """Yield (section, key, value) the way Git's config.c reads them. Subsection names are dropped.
+    """Yield (section, key, values) the way Git's config.c reads them. A subsection becomes "section.".
+
+    There are two values if Git versions disagree about the whitespace inside one.
 
     Git rejects a file with a syntax error. Here only the rest of that line is skipped: recording too
     much is safe, and other Git implementations are more tolerant.
@@ -45,24 +48,32 @@ def config_items(content):
             continue
         header = CONFIG_HEADER.match(text, i)
         if header:
-            section = header.group(1).lower()
+            section = header.group(1).lower() + ('.' if header.group(2) else '')
             i = header.end()
             continue
         # A comment or a syntax error does not match either, and ends at the newline.
         item = CONFIG_KEY.match(text, i)
         if item and item.group(2):
-            value, i = _config_value(text, item.end())
-            yield section, item.group(1).lower(), value
+            values, i = _config_values(text, item.end())
+            yield section, item.group(1).lower(), values
         else:
             i = text.index('\n', i)
 
 
-def _config_value(text, i):
-    """(value, index after its line). Only a backslash outside a comment continues the line."""
+def _config_values(text, i):
+    """(values, index after the line). Only a backslash outside a comment continues the line."""
     out = []
+    old = []  # Git before 2.45 turns every unquoted tab and CR into a space.
     keep = 0  # Length without trailing unquoted whitespace.
     quoted = False
     while i < len(text):
+        plain = CONFIG_PLAIN.match(text, i)
+        if plain:
+            out.append(plain.group())
+            old.append(plain.group())
+            i = plain.end()
+            keep = len(out)
+            continue
         ch = text[i]
         i += 1
         if ch == '\n':
@@ -70,21 +81,44 @@ def _config_value(text, i):
         if not quoted and ch in ' \t\r':
             if out:
                 out.append(ch)
+                old.append(' ')
             continue
         if not quoted and ch in '#;':
             i = text.index('\n', i)
             continue
         if ch == '"':
             quoted = not quoted
-        elif ch == '\\' and i < len(text):
-            ch = text[i]
-            i += 1
-            if ch != '\n':
-                out.append({'n': '\n', 't': '\t', 'b': '\b'}.get(ch, ch))
         else:
-            out.append(ch)
+            if ch == '\\' and i < len(text):
+                ch = {'n': '\n', 't': '\t', 'b': '\b', '\n': ''}.get(text[i], text[i])
+                i += 1
+            if ch:
+                out.append(ch)
+                old.append(ch)
         keep = len(out)
-    return _c_string(''.join(out[:keep])), i
+    return tuple(dict.fromkeys(_c_string(''.join(part[:keep])) for part in (out, old))), i
+
+
+def config_settings(content):
+    """The (kind, value) pairs of a Git config that lead to other files, without duplicates."""
+    found = {}
+    worktree = ()
+    for section, key, values in config_items(content):
+        if key == 'path' and (section == 'include' or section.startswith('includeif')):
+            kind = 'include'
+        elif section == 'core' and key in ('hookspath', 'attributesfile'):
+            kind = key
+        elif section == 'core' and key == 'worktree':
+            worktree = values  # The last one wins.
+            continue
+        else:
+            continue
+        for value in values:
+            # Since 2.52 Git skips a path with this prefix if the file is missing.
+            for path in (value, value[11:]) if value.startswith(':(optional)') else (value,):
+                found[kind, os.path.expanduser(path)] = None
+    found.update({('worktree', value): None for value in worktree})
+    return [(kind, value) for kind, value in found if value]
 
 
 def _c_string(text):
@@ -103,6 +137,8 @@ def pointer_targets(raw):
     return [target for target in dict.fromkeys(targets) if target]
 
 
+# The leading pattern of an attributes line, if Git accepts its quotes and escapes.
+QUOTED_PATTERN = re.compile(rb'"(?:[^"\\]|\\(?:[abfnrtv"\\]|[0-3][0-7][0-7]))*"')
 # Attributes that never select a driver. Any other bare word can be a macro that does.
 PLAIN_ATTRIBUTES = {
     b'text', b'crlf', b'eol', b'ident', b'binary', b'diff', b'merge', b'filter', b'whitespace', b'delta',
@@ -115,10 +151,19 @@ def selects_driver(content):
     if content.startswith(b'\xef\xbb\xbf'):
         content = content[3:]
     for line in content.split(b'\n'):
-        if line.lstrip(b' \t\r').startswith(b'#'):
+        # Only these separate words: Git takes a form feed for a pattern.
+        line = line.strip(b' \t\r')
+        if not line or line.startswith(b'#'):
             continue
-        # Git accepts "*.c"filter=x without a space after the quoted pattern.
-        for word in line.replace(b'"', b' ').split()[1:]:
+        if line.startswith(b'"'):
+            pattern = QUOTED_PATTERN.match(line)
+            if not pattern:
+                return True
+            # Git accepts "*.c"filter=x without a space after the quoted pattern.
+            words = re.split(rb'[ \t\r]+', line[pattern.end():])
+        else:
+            words = re.split(rb'[ \t\r]+', line)[1:]
+        for word in filter(None, words):
             if word.startswith((b'filter=', b'diff=', b'merge=')):
                 return True
             if (b'=' not in word and not word.startswith((b'-', b'!', b'linguist-', b'gitlab-'))
@@ -138,125 +183,225 @@ def is_git_dir(names):
 
 
 class Fingerprint:
+    """Every file is hashed and every folder walked once, however many names and settings lead there.
+
+    Files and folders are therefore known by device and inode: links, hard links and other letter cases
+    are cheap ways to make a second name.
+    """
+
     def __init__(self, root):
         self.root = os.path.realpath(root)
         self.entries = {}
+        self.digests = {}
+        self.settings = {}
+        self.harmless = set()
         self.git_dirs = set()
         self.searched = set()
-        self.configs = set()
         self.trees = set()
+        self.tree_tops = set()
 
-    def inside(self, path):
-        real = os.path.realpath(path)
+    def contains(self, real):
         return real == self.root or real.startswith(self.root.rstrip('/') + '/')
 
-    def read(self, path):
-        """(content, size) of a regular file, or None. O_NONBLOCK: opening a FIFO must not hang the host."""
+    def inside(self, path):
+        return self.contains(os.path.realpath(path))
+
+    def locate(self, path):
+        """path with its folder resolved, but not a link in its last part. ".." must not undo a link."""
+        parent, base = os.path.split(path.rstrip('/'))
+        if base in ('', '.', '..'):
+            return os.path.realpath(path)
+        return os.path.join(os.path.realpath(parent), base)
+
+    def exit_link(self, path):
+        """The link through which a path leaves the project, or None."""
+        here = '/'
+        for part in path.split('/'):
+            step = os.path.join(here, part)
+            real = os.path.realpath(step)
+            if self.contains(here) and not self.contains(real) and os.path.islink(step):
+                return step
+            here = real
+        return None
+
+    def identity(self, path):
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+            info = os.stat(path)
+        except OSError:
+            return None
+        return info.st_dev, info.st_ino
+
+    def read(self, path, known=()):
+        """(identity, content, size) of a regular file, or None. The content is None if it is known.
+
+        O_NONBLOCK: opening a FIFO must not hang the host. O_NOFOLLOW: a guest that is still running can
+        put a link here after the path was checked.
+        """
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
         except OSError:
             return None
         try:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode):
-                os.close(fd)
                 return None
-            with os.fdopen(fd, 'rb') as stream:
-                return stream.read(MAX_FILE_BYTES), info.st_size
+            identity = (info.st_dev, info.st_ino)
+            content = None
+            if identity not in known:
+                with os.fdopen(fd, 'rb', closefd=False) as stream:
+                    content = stream.read(MAX_FILE_BYTES)
+            return identity, content, info.st_size
         except OSError:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
             return None
+        finally:
+            os.close(fd)
 
-    def add(self, path):
-        """Record one file or link. Returns its content for pointer files."""
+    def add(self, path, content=False):
+        """Record one file or link, and the file a link leads to. Returns the content if asked for."""
+        located = self.locate(path)
+        if not self.contains(located):
+            link = self.exit_link(path)
+            if link:
+                self.add(link)
+            return None
+        path = located
         name = os.path.relpath(path, self.root)
+        if name in self.entries and not content:
+            return None
         try:
             info = os.lstat(path)
+            target = os.readlink(path) if stat.S_ISLNK(info.st_mode) else None
         except OSError:
             return None
         parts = [stat.S_IFMT(info.st_mode), info.st_mode & 0o111]
-        if stat.S_ISLNK(info.st_mode):
-            try:
-                parts.append(os.readlink(path))
-            except OSError:
-                return None
-        content = None
-        if self.inside(path):
-            loaded = self.read(path)
-            if loaded is not None:
-                content, size = loaded
-                parts += [hashlib.sha256(content).hexdigest(), size]
+        data = None
+        if target is not None:
+            # The final path also covers a link to a link.
+            real = os.path.realpath(path)
+            parts += [target, real]
+            if self.contains(real) and os.path.isfile(real) and not os.path.islink(real):
+                data = self.add(real, content)
+        elif stat.S_ISREG(info.st_mode):
+            loaded = self.read(path, () if content else self.digests)
+            if loaded:
+                identity, data, size = loaded
+                if data is not None:
+                    self.digests[identity] = [hashlib.sha256(data).hexdigest(), size]
+                parts += self.digests[identity]
         self.entries[name] = hashlib.sha256(json.dumps(parts).encode()).hexdigest()
-        return content
+        return data
+
+    def walk(self, path, seen):
+        """os.walk without the folders in seen, which also ends loops."""
+        for parent, dirs, files in os.walk(os.path.realpath(path)):
+            identity = self.identity(parent)
+            if identity in seen:
+                dirs[:] = []
+                continue
+            seen.add(identity)
+            dirs.sort()
+            yield parent, dirs, sorted(files)
 
     def add_tree(self, path):
         """Record all files below path, such as a hooks folder."""
-        if os.path.islink(path) or not os.path.isdir(path):
-            self.add(path)
-        key = (os.path.normpath(path), os.path.realpath(path))
-        if key in self.trees or not os.path.isdir(path) or not self.inside(path):
+        located = self.locate(path)
+        if located in self.tree_tops:
             return
-        self.trees.add(key)
-        for parent, dirs, files in os.walk(path):
+        if not self.inside(located):
+            self.add(path)
+            return
+        self.tree_tops.add(located)
+        if os.path.islink(located) or not os.path.isdir(located):
+            self.add(located)
+        for parent, dirs, files in self.walk(located, self.trees):
             for name in files + [d for d in dirs if os.path.islink(os.path.join(parent, d))]:
                 if not name.endswith('.sample'):
                     self.add(os.path.join(parent, name))
 
     def add_attributes(self, path):
-        """Record a .gitattributes file, unless it is readable and only has harmless attributes."""
-        if not os.path.islink(path):
-            loaded = self.read(path)
-            if loaded and len(loaded[0]) == loaded[1] and not selects_driver(loaded[0]):
-                return
+        """Record an attributes file, unless it is readable and only has harmless attributes."""
+        located = self.locate(path)
+        if self.contains(located):
+            # A link is recorded: read refuses it.
+            loaded = self.read(located, self.harmless)
+            if loaded:
+                identity, content, size = loaded
+                if content is None:
+                    return
+                if len(content) == size and not selects_driver(content):
+                    self.harmless.add(identity)
+                    return
         self.add(path)
 
-    def add_config(self, path, worktree):
-        pending = [path]
+    def add_configs(self, git_dir, worktree):
+        """Record the config of one repository and the files it leads to."""
+        pending = [os.path.join(git_dir, name) for name in ('config', 'config.worktree')]
+        names = set()
+        seen = set()
+        worktrees = {worktree: None}
+        programs = {}
         while pending:
             path = pending.pop()
-            # Record every name. The same file read from another folder or worktree has other targets.
-            content = self.add(path)
-            context = (os.path.realpath(path), os.path.realpath(os.path.dirname(path)), worktree)
-            if content is None or context in self.configs:
+            located = self.locate(path)
+            if located in names:
                 continue
-            self.configs.add(context)
-            for section, key, value in config_items(content):
-                if not value:
-                    continue
-                if section in ('include', 'includeif') and key == 'path':
-                    target = os.path.join(os.path.dirname(path), os.path.expanduser(value))
-                    if self.inside(target):
-                        pending.append(target)
-                elif section == 'core' and key == 'hookspath':
-                    target = os.path.join(worktree, os.path.expanduser(value))
-                    if self.inside(target):
-                        self.add_tree(target)
+            identity = self.identity(located) if self.inside(located) else None
+            if identity is None:
+                self.add(path)
+                continue
+            names.add(located)
+            if identity in self.settings:
+                self.add(located)
+            else:
+                content = self.add(located, content=True)
+                self.settings[identity] = config_settings(content) if content else []
+            # The same file read from another folder has other targets.
+            folder = os.path.dirname(located)
+            if (identity, folder) in seen:
+                continue
+            seen.add((identity, folder))
+            for kind, value in self.settings[identity]:
+                if kind == 'include':
+                    pending.append(os.path.join(folder, value))
+                elif kind == 'worktree':
+                    worktrees[os.path.join(git_dir, value)] = None
+                else:
+                    programs[kind, value] = None
+        # core.worktree can come after a relative path that starts there.
+        for base in worktrees:
+            for kind, value in programs:
+                add = self.add_tree if kind == 'hookspath' else self.add_attributes
+                add(os.path.join(base, value))
 
     def add_git_dir(self, path, worktree):
         """Record the control files of one repository and everything it points to."""
-        # A relative hooksPath starts at the worktree, so each worktree of a repository counts.
-        real = os.path.realpath(path)
-        if (real, worktree) in self.git_dirs or not self.inside(path) or not os.path.isdir(path):
+        if not self.inside(path):
+            self.add(path)
             return
-        self.git_dirs.add((real, worktree))
-        for name in ('config', 'config.worktree'):
-            self.add_config(os.path.join(path, name), worktree)
+        # A relative hooksPath starts at the worktree, so each worktree of a repository counts.
+        path = os.path.realpath(path)
+        if (path, worktree) in self.git_dirs or not os.path.isdir(path):
+            return
+        self.git_dirs.add((path, worktree))
+        self.add_configs(path, worktree)
         self.add_tree(os.path.join(path, 'hooks'))
         self.add(os.path.join(path, 'info', 'attributes'))
         self.add(os.path.join(path, 'gitdir'))
-        common = self.add(os.path.join(path, 'commondir'))
+        common = self.add(os.path.join(path, 'commondir'), content=True)
         if common:
             for target in pointer_targets(common):
                 self.add_git_dir(os.path.join(path, target), worktree)
-        if real in self.searched:
-            return
-        self.searched.add(real)
         for group in ('modules', 'worktrees'):
+            group = os.path.join(path, group)
+            if os.path.islink(group) or not os.path.isdir(group):
+                self.add(group)
+            if not self.inside(group):
+                continue
             # Submodule names may contain slashes, so search for repositories at any depth.
-            for parent, dirs, files in os.walk(os.path.join(path, group)):
+            for parent, dirs, files in self.walk(group, self.searched):
+                for name in dirs:
+                    if os.path.islink(os.path.join(parent, name)):
+                        self.add(os.path.join(parent, name))
                 dirs_low = {d.casefold() for d in dirs}
                 if 'head' in dirs_low | {f.casefold() for f in files}:
                     self.add_git_dir(parent, worktree)
@@ -266,7 +411,7 @@ class Fingerprint:
                     ]
 
     def scan(self):
-        for parent, dirs, files in os.walk(self.root):
+        for parent, dirs, files in self.walk(self.root, set()):
             for name in files:
                 if name.casefold() == '.gitattributes':
                     self.add_attributes(os.path.join(parent, name))
@@ -278,7 +423,7 @@ class Fingerprint:
                 if normalize_name(name) != '.git':
                     continue
                 path = os.path.join(parent, name)
-                content = self.add(path) if name in files or os.path.islink(path) else None
+                content = self.add(path, content=True) if name in files or os.path.islink(path) else None
                 if content is None:
                     self.entries.setdefault(os.path.relpath(path, self.root), 'repository')
                     self.add_git_dir(path, parent)
