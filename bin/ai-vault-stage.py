@@ -117,7 +117,7 @@ def check_copy(command):
             raise ValueError('Git metadata or guest control file is forbidden in a copy stage: ' + shown(name))
         if path.is_symlink():
             check_symlink_target(root, path.parent, path)
-        # Find the host entries this name can land on when the file system ignores case.
+        # Find the host entries this name can land on, also when the file system ignores case.
         matches = []
         for host_parent in host_names.get(parent, []):
             if host_parent not in listings:
@@ -130,7 +130,7 @@ def check_copy(command):
             matches += [os.path.join(host_parent, entry)
                         for entry in ([base] if base in similar else similar)]
         host_names[name] = matches
-        collisions += [(name, match) for match in matches if match != name]
+        collisions += [(name, match) for match in matches]
     if collisions:
         allowed = list_transfer(command, command[-1])
         for name, match in collisions:

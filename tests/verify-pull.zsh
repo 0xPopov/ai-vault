@@ -160,6 +160,39 @@ grep -q 'would replace the excluded host path' "$tmp/error"
 [[ "$(cat .vault-token)" == host-secret ]]
 names=(*(ND)); (( ! ${names[(Ie)$'.vault-to\u212aen']} ))
 command unlink "$tmp/guest/"$'.vault-to\u212aen'
+# Rules such as .ssh/ match folders only, so a guest file of that name is sent. It must not remove the host folder.
+mkdir .ssh
+print host-secret > .ssh/key
+print guest > "$tmp/guest/.ssh"
+vault-pull --name test-vm "$tmp/stage4e"
+if vault-pull --apply --delete "$tmp/stage4e" 2> "$tmp/error"; then print -u2 'FAIL: guest file replaced an excluded folder'; exit 1; fi
+grep -qF "'.ssh' would replace the excluded host path '.ssh'" "$tmp/error"
+[[ -d .ssh && "$(cat .ssh/key)" == host-secret ]]
+command unlink "$tmp/guest/.ssh"
+# A host link that leaves the project is never sent, but a guest folder of that name is.
+mkdir "$tmp/outside" "$tmp/guest/logs"
+ln -s "$tmp/outside" logs
+print guest > "$tmp/guest/logs/new"
+vault-pull --name test-vm "$tmp/stage4f"
+if vault-pull --apply "$tmp/stage4f" 2> "$tmp/error"; then print -u2 'FAIL: guest folder replaced a skipped host link'; exit 1; fi
+grep -qF "'logs' would replace the excluded host path 'logs'" "$tmp/error"
+[[ "$(readlink logs)" == "$tmp/outside" && ! -e "$tmp/outside/new" ]]
+rm -r "$tmp/guest/logs"
+command unlink logs
+# Shared paths may still change between file and folder.
+mkdir "$tmp/guest/was-folder"
+print guest > "$tmp/guest/was-folder/inner"
+print guest > "$tmp/guest/was-file"
+vault-pull --name test-vm "$tmp/stage4g"
+vault-pull --apply "$tmp/stage4g"
+[[ -f was-folder/inner && -f was-file ]]
+rm -r "$tmp/guest/was-folder" "$tmp/guest/was-file"
+mkdir "$tmp/guest/was-file"
+print guest > "$tmp/guest/was-file/inner"
+print guest > "$tmp/guest/was-folder"
+vault-pull --name test-vm "$tmp/stage4h"
+vault-pull --apply --delete "$tmp/stage4h"
+[[ -f was-file/inner && -f was-folder ]]
 mv "$tmp/guest/file" "$tmp/guest/File"
 vault-pull --name test-vm "$tmp/stage5"
 vault-pull --apply --delete "$tmp/stage5"
