@@ -284,6 +284,11 @@ cmd_ui() {
   python3 -I "$SCRIPT_DIR/ai-vault-ui.py" "$@"
 }
 
+cmd_logs() {
+  export AI_VAULT_VOL
+  python3 -I "$SCRIPT_DIR/ai_vault_activity.py" logs "$@"
+}
+
 # A small app with the ai-vault icon that opens the dashboard. It only runs this checkout, so it needs no updates.
 cmd_app() {
   local app="${1:-$HOME/Applications}/ai-vault.app" id=ai-vault.dashboard contents plist volume=""
@@ -375,6 +380,7 @@ main() {
     upgrade)         cmd_upgrade "$@" ;;
     ls)              cmd_ls "$@" ;;
     ui)              cmd_ui "$@" ;;
+    logs)            cmd_logs "$@" ;;
     app)             cmd_app "$@" ;;
     container-net)   cmd_container_net "$@" ;;
     *)
@@ -390,6 +396,7 @@ Subcommands:
   app [folder]                    Create ai-vault.app, which opens the dashboard (default: ~/Applications)
   ls                              List all VMs inside the encrypted AI Vault
   ui [--demo]                     Open the activity dashboard in your browser
+  logs [on|off|keep|preview|clean]  Settings of the activity log, and deleting old logs
   container-net                   Print Apple container default gateway & subnet
 EOF
       ;;

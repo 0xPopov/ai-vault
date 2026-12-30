@@ -380,7 +380,7 @@ DEMO_MACHINES = [
     {"name": "vault-base", "status": "Stopped", "cpus": 6, "memory": 12 << 30, "disk": 100 << 30, "mount": None},
 ]
 DEMO_SETUP = {"vault": True, "keys": {name: name in ("anthropic", "openai")
-                                      for name in ai_vault_actions.KEYS}}
+                                      for name in ai_vault_actions.KEYS}, "logs": {"on": True, "keep": None}}
 DEMO_STEPS = {
     "fix": [("read", "Read", "src/cart/total.ts"), ("read", "Grep", "applyDiscount  in src"),
             ("command", "Bash", "npm test -- cart"), ("edit", "Edit", "src/cart/total.ts"),

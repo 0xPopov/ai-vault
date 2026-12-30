@@ -116,6 +116,8 @@ class Actions:
             "upgrade": self._upgrade, "stop": self._stop, "stop-all": self._stop_all, "repair": self._repair,
             "delete": self._delete,
             "key-set": self._key_set, "key-remove": self._key_remove, "terminal": self._terminal,
+            "log": self._log, "log-keep": self._log_keep, "log-preview": self._log_preview,
+            "log-clean": self._log_clean,
         }
 
     # ------------------------------------------------------------ for the server
@@ -146,7 +148,7 @@ class Actions:
         return {**job, "lines": job["lines"][-MAX_LINES:]} if job else None
 
     def setup(self):
-        return {"vault": os.path.exists(self.bundle), "keys": self._saved_keys()}
+        return {"vault": os.path.exists(self.bundle), "keys": self._saved_keys(), "logs": self._log_settings()}
 
     def close(self):
         self.cancel()
@@ -394,6 +396,66 @@ class Actions:
         if code:
             raise Refused("The key could not be removed.")
         return f"The {label} key is removed."
+
+    # ------------------------------------------------------------ the activity log
+
+    @staticmethod
+    def _log_settings():
+        """None if the settings file is damaged."""
+        try:
+            settings = activity.load_settings()
+        except (OSError, ValueError):
+            return None
+        return {"on": settings.get("activity_log", True), "keep": settings.get("activity_keep_days")}
+
+    @staticmethod
+    def _save_log(**changes):
+        try:
+            activity.save_settings(**changes)
+        except (OSError, ValueError) as error:
+            raise Refused(f"The setting could not be saved. Check {activity.SETTINGS}.") from error
+
+    def _log(self, value):
+        if value not in ("on", "off"):
+            raise Refused("Unknown setting.")
+        if value == "off":  # the page alone must not be able to hide what agents do
+            self._ask(CONFIRM, "Stop recording? New sessions will not appear in the activity log. Existing logs stay, "
+                               "and the isolation works as before.", "Stop recording")
+        self._save_log(activity_log=value == "on")
+        return f"The activity log is {value} for new sessions."
+
+    def _log_keep(self, value):
+        if value not in ("1", "7", "30", "forever"):
+            raise Refused("Unknown setting.")
+        days = None if value == "forever" else int(value)
+        if days:
+            logs = activity.old_logs(self.volume, days) if self._unlocked() else None
+            effect = "The vault is locked, so existing logs cannot be counted." if logs is None else \
+                f"This deletes {activity.describe_logs(logs)} when the next session starts."
+            self._ask(CONFIRM, f"Keep logs for {activity.keep_text(days)} only? {effect}", "Change")
+        self._save_log(activity_keep_days=days)
+        return f"Logs are kept for {activity.keep_text(days)}." if days else "Logs are kept forever."
+
+    def _old_logs(self, which):
+        """Returns (logs, words for them)."""
+        self._need_unlocked()
+        settings = self._log_settings()
+        if which not in ("old", "all") or not settings or which == "old" and not settings["keep"]:
+            raise Refused("Choose first how long logs are kept.")
+        logs = activity.old_logs(self.volume, settings["keep"] if which == "old" else None)
+        kind = f"older than {activity.keep_text(settings['keep'])}" if which == "old" else "of finished sessions"
+        return logs, f"{activity.describe_logs(logs)} {kind}"
+
+    def _log_preview(self, which):
+        return f"Found {self._old_logs(which)[1]}. Nothing was deleted."
+
+    def _log_clean(self, which):
+        logs, words = self._old_logs(which)
+        if not logs:
+            return f"Found {words}. Nothing was deleted."
+        self._ask(CONFIRM, f"Delete {words}? This cannot be undone. Running sessions are kept.", "Delete")
+        activity.delete_logs(self.volume, logs)
+        return f"Deleted {words}."
 
     # ------------------------------------------------------------ agents need a terminal
 

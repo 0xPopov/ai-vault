@@ -990,6 +990,7 @@ vault-once() {
 # Initialize golden vault-base VM or upgrade OpenCode v2 across base + ai-ephemeral
 vault-init-base() { "$AI_VAULT_HOME/bin/ai-sandbox" init-base "$@"; }
 vault-upgrade()   { "$AI_VAULT_HOME/bin/ai-sandbox" upgrade "$@"; }
+vault-logs()      { "$AI_VAULT_HOME/bin/ai-sandbox" logs "$@"; }
 ai-keys()         { "$AI_VAULT_HOME/bin/ai-sandbox" keys "$@"; }
 
 # ============================================================
