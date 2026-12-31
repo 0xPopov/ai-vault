@@ -155,11 +155,32 @@ with tempfile.TemporaryDirectory() as folder:
             raise AssertionError(bad)
         except actions.Refused:
             pass
-    for damaged in ("{", "[]", '{"network_isolation": "no"}'):
+    for damaged in ("{", "[]"):
         path.write_text(damaged)
         assert actions.read_protection() is None
+        try:
+            buttons._protect("live_mount_guard:on")
+            raise AssertionError("a file that cannot be read was replaced")
+        except actions.Refused as error:
+            assert str(path) in str(error) and path.read_text() == damaged
+
+    # The activity log keeps its settings in the same file.
+    path.write_text('{"network_isolation": "no", "activity_log": false, "activity_keep_days": 7, "later": [1]}')
+    assert actions.read_protection() is None
     buttons._protect("live_mount_guard:on")
     saved = json.loads(path.read_text())
-    assert saved["live_mount_guard"] is True and set(saved) == {"live_mount_guard", "live_mount_guard_changed"}
-    assert actions.network_changed() == 0
-print("PASS: switches are saved, turning one off needs the macOS window, damage is not 'off'")
+    assert saved.pop("live_mount_guard_changed") and actions.network_changed() == 0
+    assert saved == {"network_isolation": True, "live_mount_guard": True, "activity_log": False,
+                     "activity_keep_days": 7, "later": [1]}, saved
+    actions.activity.SETTINGS = str(path)
+    actions.activity.save_settings(activity_keep_days=30)
+    assert actions.read_protection() == {"network_isolation": True, "live_mount_guard": True}
+    path.write_text('{"live_mount_guard": true, "activity_keep_days": "damaged"}')
+    buttons._protect("network_isolation:on")
+    assert json.loads(path.read_text())["activity_keep_days"] == "damaged"
+    link = path.with_name("link.json")
+    link.symlink_to(path)
+    actions.switches.PATH = str(link)
+    buttons._protect("network_isolation:on")
+    assert link.is_symlink() and link.resolve() == path.resolve()
+print("PASS: switches are saved, turning one off needs the macOS window, damage is not 'off', other settings stay")

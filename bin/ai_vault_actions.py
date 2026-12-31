@@ -125,23 +125,6 @@ def network_changed():
         return 0
 
 
-def write_protection(name, on):
-    try:
-        data = switches.load()
-    except ValueError:
-        data = {}
-    folder = os.path.dirname(switches.PATH)
-    os.makedirs(folder, exist_ok=True)
-    handle, path = tempfile.mkstemp(dir=folder)  # private to this user
-    try:
-        with os.fdopen(handle, "w", encoding="utf-8") as stream:
-            json.dump({**data, name: on, name + "_changed": time.time()}, stream, indent=2)
-        os.replace(path, switches.PATH)
-    except BaseException:
-        os.unlink(path)
-        raise
-
-
 def started(settings):
     """When a container was created. Unknown counts as now."""
     try:
@@ -479,9 +462,12 @@ class Actions:
                       "live_mount_guard": "Sessions that run now lose it at once."}[name]
             self._ask(CONFIRM, f"Turn off {label}? {effect}", "Turn off")
         try:
-            write_protection(name, value == "on")
+            switches.save(name, value == "on")
         except OSError as error:
             raise Refused("The switch could not be saved.") from error
+        except ValueError as error:
+            raise Refused(f"{switches.PATH} is damaged and was not changed, because it also holds your activity log "
+                          "settings. Correct or delete this file.") from error
         return f"{label[0].upper()}{label[1:]} is {value}."
 
     # ------------------------------------------------------------ API keys

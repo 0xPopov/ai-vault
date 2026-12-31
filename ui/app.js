@@ -709,7 +709,7 @@ function drawProtection() {
         toggle(name, title, active, partial)),
         unknown.length ? el("p", { class: "gap" }, icon("warning", "warning"), el("span", {}, `${unknown.join(" and ")} did not answer, so machines that already run could not be checked.`)) : null,
         different.map((vm) => el("div", { class: "gap" }, icon("warning", "warning"),
-          el("span", {}, el("b", { class: "mono" }, vm.name), vm.folder ? [" (", el("span", { class: "mono" }, vm.folder), ")"] : "", active ? " was started with an open network. After one restart you can switch it while it runs" : " stays blocked until it stops", active ? ". Stopping it ends the agents in it." : ". It cannot be opened while it runs. Stop it, then start the agent again."),
+          el("span", {}, el("b", { class: "mono" }, vm.name), vm.folder ? [" (", el("span", { class: "mono" }, vm.folder), ")"] : "", name === "live_mount_guard" ? " runs without the live-mount guard" : active ? " was started with an open network. After one restart you can switch it while it runs" : " stays blocked until it stops", active ? ". Stopping it ends the agents in it." : ". It cannot be opened while it runs. Stop it, then start the agent again."),
           button("Stop it now", vm.action, vm.name, { danger: true, about: vm.name }))),
         gated.length ? el("div", { class: "gap quiet" }, icon("info"), el("span", {}, `${gated.join(", ")} ${active ? "no longer has" : "now has"} web access. The agent keeps running.`)) : null,
         starting.length ? el("p", { class: "gap quiet" }, el("span", { class: "dot running" }), `${starting.join(", ")} is starting. The agent starts after the protection is active.`) : null);

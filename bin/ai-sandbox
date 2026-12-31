@@ -325,6 +325,7 @@ cmd_app() {
   plutil -insert CFBundleIconFile -string icon "$plist"
   plutil -insert LSUIElement -bool true "$plist"  # it only opens the browser
   plutil -insert LSArchitecturePriority -json "[\"arm64\"]" "$plist"  # else macOS asks for Rosetta to run a script
+  rm -f "$contents/Resources/icon.icns"  # cp cannot write over a read-only file of an earlier app
   cp "$REPO_ROOT/ui/icon.icns" "$contents/Resources/icon.icns"
   # Finder does not read ~/.zshrc, so keep custom vault paths here.
   local env_lines=""

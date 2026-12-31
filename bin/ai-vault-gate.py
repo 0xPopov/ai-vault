@@ -49,7 +49,7 @@ def public_addresses(host, port):
     for family, _, _, _, address in answers:
         ip = ipaddress.ip_address(address[0].split("%")[0])
         ip = getattr(ip, "ipv4_mapped", None) or getattr(ip, "sixtofour", None) or ip
-        if ip.is_global and not ip.is_multicast:
+        if ip.is_global and not ip.is_multicast and not ip.is_reserved:  # reserved: also IPv4 inside IPv6, like NAT64
             found.append((family, address))
     if not found:
         raise Refused("403 Forbidden", "ai-vault allows only public internet addresses here.")
@@ -99,6 +99,8 @@ class Gate:
                 raise Refused("400 Bad Request", "Invalid request.")
             head += part
         head, _, rest = head.partition(b"\r\n\r\n")
+        if len(head) > MAX_HEAD:  # the end can arrive together with too much
+            raise Refused("400 Bad Request", "Invalid request.")
         first, *lines = head.split(b"\r\n")
         headers = [line.partition(b":") for line in lines]
         given = [value.strip() for name, _, value in headers if name.lower() == b"proxy-authorization"]

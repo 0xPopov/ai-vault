@@ -111,6 +111,49 @@ if run true || ai-tmp --no-proxy shell > "$T/out" 2>&1; then fail 'damaged switc
 [[ ! -s "$T/calls" ]] || fail 'something started'
 print 'PASS: damaged switches refuse vault and ai-tmp'
 
+# Nothing may be created before the request is checked, and a stopped service never counts as ready.
+unset AI_VAULT_LIVE_SWITCH; switch false false; reset; rm -f "$T/net"
+if ai-tmp . --copy --no-proxy shell > "$T/out" 2>&1; then fail 'live mount and copy together'; fi
+if (cd "$tmp/config" && ai-tmp . --no-proxy shell > "$T/out" 2>&1); then fail 'refused folder'; fi
+[[ ! -s "$T/calls" ]] || fail 'the network was created before the request was checked'
+SERVICE_OFF=1 ai-tmp --no-proxy shell -c true > "$T/out" 2>&1 || fail 'ai-tmp without the service'
+grep -q -- '--dns-option no-aaaa' "$T/calls" && ! grep -q 'network create' "$T/calls" || fail 'sealed without the service'
+switch true false; reset
+if SERVICE_OFF=1 ai-tmp --no-proxy shell -c true > "$T/out" 2>&1; then fail 'isolated without the service'; fi
+grep -q 'container system start' "$T/out" && [[ ! -s "$T/calls" ]] || fail 'no hint to start the service'
+
+# Scripts with "set -e": a program that has already ended must not cut the clean-up short.
+cat > "$T/strict" <<'SH'
+set -e
+source "$1"
+_iterm_set_profile() { :; }
+_ai_vault_offline_run() { shift; "$@"; }
+kill() {
+  if [[ "$1" == -0 ]]; then builtin kill "$@"; return; fi
+  print -r -- "$*" >> "$T/killed-pids"; builtin kill "$@"; return 1
+}
+_ai_vault_guard_start() { return 1; }  # the longest way out: everything already runs
+rc=0
+"${(@)argv[2,-1]}" || rc=$?
+print "end $rc"
+(( ! ${STRICT_LAST:-0} )) || { "${(@)argv[2,-1]}"; print 'not reached'; }
+SH
+export TMPDIR="$T/private"; mkdir "$TMPDIR"
+switch false true
+for command in 'vault --name test-vm --no-proxy true' 'ai-tmp . --no-proxy shell -c true'; do
+  for last in 0 1; do  # 1: not in a condition, where "set -e" counts
+    reset; : > "$T/killed-pids"
+    STRICT_LAST=$last zsh "$T/strict" "$AI_VAULT_HOME/shell/ai-sandbox.zsh" ${=command} > "$T/out" 2>&1 || true
+    grep -qx 'end 1' "$T/out" && ! grep -q 'not reached' "$T/out" || fail "$command under set -e"
+    [[ "$(wc -l < "$T/killed-pids")" -gt 0 ]] || fail "$command: nothing was running, so nothing was tested"
+    [[ -z "$(ls -A "$TMPDIR")" ]] || fail "$command left files behind under set -e: $(ls -A "$TMPDIR")"
+    [[ -z "$(ls -A "$AI_VAULT_LIMA/test-vm/ai-vault-sessions" 2>/dev/null)" ]] || fail "$command left its session record"
+  done
+done
+unset TMPDIR; rm -f "$T/net"
+export AI_VAULT_LIVE_SWITCH=off
+print 'PASS: ai-tmp checks before it creates, needs the service, and clean-up is complete under set -e'
+
 switch false true; reset
 run sh -c "$plant" || fail 'the VM was not stopped while the hook was there'
 grep -q 'LIVE-MOUNT GUARD' "$T/out" && grep -q post-merge "$T/out" || fail 'no report'
@@ -197,4 +240,7 @@ expect 'service off' "$(SERVICE_OFF=1 look)" 'network_isolation:/ live_mount_gua
 rm "$T/boxes"
 print 'PASS: the page tells protected, unprotected, starting and unknown machines apart'
 if (cd "$tmp/config" && _ai_vault_check_safe_dir "$PWD" test live 2>/dev/null); then fail 'switches exposed'; fi
-print 'PASS: the folder with the switches is never exposed'
+ln -s "$tmp/config/settings.json" "$tmp/project/settings-link"
+if (AI_VAULT_SETTINGS="$tmp/project/settings-link"; _ai_vault_check_safe_dir "$tmp/project" test live 2>/dev/null); then fail 'a link to the switches exposed'; fi
+rm "$tmp/project/settings-link"
+print 'PASS: the folder with the switches, and links to them, are never exposed'

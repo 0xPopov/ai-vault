@@ -106,12 +106,22 @@ for headers in ("", GOOD.replace("Basic ", "Basic x"), GOOD + GOOD):
     assert b"407" in ask(f"CONNECT site.example:{echo_port} HTTP/1.1", headers)[1]
 for host in ("127.0.0.1", "localhost", "0.0.0.0", "[::1]", "[::ffff:127.0.0.1]", "10.0.0.1", "192.168.1.1", "172.16.0.1",
              "169.254.169.254", "100.100.1.1", "224.0.0.1", "2130706433", "0x7f.1", "[fe80::1]", "[fd00::1]", "[2002:7f00:1::]",
+             "[64:ff9b::127.0.0.1]", "[64:ff9b::192.168.1.1]", "[::127.0.0.1]", "[::ffff:192.168.1.1]",
              "rebind.example", "mixed.example"):
     answer = ask(f"CONNECT {host}:{echo_port} HTTP/1.1")[1]
     assert answer.split()[1] in (b"403", b"502", b"400"), (host, answer)
 for first in ("CONNECT site.example HTTP/1.1", "GET / HTTP/1.1", "GET ftp://site.example/ HTTP/1.1", "junk",
               "CONNECT a@b.example:1 HTTP/2", "CONNECT site.example:99999 HTTP/1.1"):
     assert b"400" in ask(first)[1], first
+for size, wanted in ((gate.MAX_HEAD, b"200"), (gate.MAX_HEAD + 1, b"400"), (70000, b"400"), (200000, b"400")):
+    first = f"CONNECT site.example:{echo_port} HTTP/1.1"
+    fill = "X: " + "x" * (size - len(first) - 2 - len(GOOD) - 3)  # the whole head without its last empty line
+    try:
+        answer = ask(first, GOOD + fill + "\r\n")[1]
+    except (ConnectionResetError, BrokenPipeError):
+        answer = b"- 400 closed while the rest was still sent"
+    assert wanted in answer, (size, answer)
+print("PASS: open: a head of 64 KiB is accepted, one more byte is not")
 print("PASS: open: wrong keys, this Mac, the local network, disguised addresses and bad requests are refused")
 
 Site.seen.clear()
