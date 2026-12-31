@@ -23,6 +23,7 @@ import secrets
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import zlib
@@ -540,6 +541,184 @@ class Exchange:
             unread=True if self.unread else None, **self.tokens)
 
 
+# ---------------------------------------------------------------- settings and deleting old logs
+
+SETTINGS = os.environ.get("AI_VAULT_SETTINGS") or os.path.expanduser("~/.config/ai-vault/settings.json")
+KEEP_DAYS = (1, 7, 30)  # without a setting, logs are kept forever
+DAY_SECONDS = 24 * 3600
+LOG_FILE = re.compile(rf"({SESSION_ID.pattern})\.jsonl(\.files)?")
+
+
+def load_settings():
+    """The whole settings file. Raises ValueError if it is damaged: do not guess about recording or deleting."""
+    try:
+        with open(SETTINGS, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except FileNotFoundError:
+        return {}
+    keep = data.get("activity_keep_days") if isinstance(data, dict) else ""
+    if keep is not None and (type(keep) is not int or keep not in KEEP_DAYS) or \
+            type(data.get("activity_log", True)) is not bool:
+        raise ValueError("damaged settings")
+    return data
+
+
+def save_settings(**changes):
+    """Other settings in the file stay. None removes a setting."""
+    data = {k: v for k, v in {**load_settings(), **changes}.items() if v is not None}
+    path = os.path.realpath(SETTINGS)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, new = tempfile.mkstemp(dir=os.path.dirname(path))  # private to this user
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=2)
+        os.replace(new, path)
+    except BaseException:
+        os.unlink(new)
+        raise
+
+
+def open_folder(volume):
+    """Everything below works relative to this folder, so a link can never lead out of it."""
+    return os.open(os.path.join(volume, "activity"), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+
+def is_active(folder, session):
+    """True if the session may still be running. When in doubt, the log is kept."""
+    try:
+        fd = os.open(session + ".jsonl", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+    except FileNotFoundError:
+        return False  # only the file list of an interrupted session is left
+    except OSError:
+        return True
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(fd)
+        first = handle.readline(65536)
+        handle.seek(max(0, info.st_size - 65536))
+        if re.search(rb'^\{"t":[0-9]+,"k":"end"', handle.read(), re.M):
+            return False
+    try:
+        pid = int(json.loads(first)["pid"])
+        if pid <= 0:
+            raise ValueError
+        os.kill(pid, 0)  # only asks if the process exists
+        return True
+    except PermissionError:
+        return True  # it exists
+    except (ProcessLookupError, OverflowError):
+        return False
+    except (KeyError, TypeError, ValueError):
+        return time.time() - info.st_mtime < DAY_SECONDS  # unreadable: it may just be starting
+
+
+def old_logs(volume, days):
+    """[(file name, size, last written)] of finished sessions older than days, or of all with None."""
+    found = []
+    try:
+        folder = open_folder(volume)
+    except FileNotFoundError:
+        return found
+    try:
+        for name in sorted(os.listdir(folder)):
+            match = LOG_FILE.fullmatch(name)
+            if not match:
+                continue
+            try:
+                info = os.stat(name, dir_fd=folder, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(info.st_mode) or days and time.time() - info.st_mtime <= days * DAY_SECONDS:
+                continue
+            if not is_active(folder, match[1]):
+                found.append((name, info.st_size, info.st_mtime))
+    finally:
+        os.close(folder)
+    return found
+
+
+def delete_logs(volume, logs):
+    if not logs:
+        return
+    folder = open_folder(volume)
+    try:
+        for name, _, _ in logs:
+            try:
+                os.unlink(name, dir_fd=folder)
+            except FileNotFoundError:
+                pass
+    finally:
+        os.close(folder)
+
+
+def describe_logs(logs):
+    dates = [time.strftime("%Y-%m-%d", time.localtime(when)) for _, _, when in sorted(logs, key=lambda log: log[2])]
+    count = len({LOG_FILE.fullmatch(name)[1] for name, _, _ in logs})
+    size = sum(size for _, size, _ in logs)
+    return f"{count} session log{'' if count == 1 else 's'} ({max(1, size // 1024)} KB, " \
+           f"last used {dates[0]} to {dates[-1]})" if logs else "no logs"
+
+
+def keep_text(days):
+    return "forever" if not days else "1 day" if days == 1 else f"{days} days"
+
+
+def confirm(question):
+    print(f"{question} [y/N] ", end="", flush=True)
+    return sys.stdin.readline().strip().lower() in ("y", "yes")
+
+
+def command_logs(args):
+    volume = os.environ["AI_VAULT_VOL"]
+    unlocked = os.path.isdir(volume)
+    try:
+        settings = load_settings()
+    except ValueError:
+        raise SystemExit(f"{SETTINGS} is damaged. Nothing is recorded or deleted until you repair or remove it.") from None
+    keep = settings.get("activity_keep_days")
+    if args.do in ("on", "off"):
+        save_settings(activity_log=args.do == "on")
+        print(f"The activity log is {args.do} for new sessions. Sessions that run now do not change.")
+        if args.do == "off":
+            print("vault-ui will not show new sessions. Existing logs stay. Isolation, the proxy rules and the Git "
+                  "warnings work as before.")
+    elif args.do == "keep":
+        if args.value not in ("1", "7", "30", "forever"):
+            raise SystemExit("Usage: vault-logs keep <1|7|30|forever>   (days)")
+        days = None if args.value == "forever" else int(args.value)
+        if days and days != keep:
+            logs = old_logs(volume, days) if unlocked else None
+            if logs is None:
+                print("The vault is locked, so existing logs cannot be counted.")
+            elif logs:
+                print(f"This deletes {describe_logs(logs)} when the next session starts.")
+            if (logs is None or logs) and not confirm(f"Keep logs for {keep_text(days)} only?"):
+                raise SystemExit("Nothing was changed.")
+        save_settings(activity_keep_days=days)
+        print(f"Logs are kept for {keep_text(days)}." if days else "Logs are kept forever.")
+    elif args.do in ("preview", "clean"):
+        if not unlocked:
+            raise SystemExit("The vault is locked. Nothing was deleted.")
+        if not keep and not args.all:
+            raise SystemExit("Logs are kept forever, so none are old. Use --all, or first: vault-logs keep <1|7|30>")
+        logs = old_logs(volume, None if args.all else keep)
+        kind = "All finished sessions" if args.all else f"Older than {keep_text(keep)}"
+        print(f"{kind}: {describe_logs(logs)}. Running sessions are kept.")
+        if args.do == "preview":
+            for name, _, _ in logs:
+                print("  " + name)
+        elif logs:
+            if args.all and not confirm("Delete them? This cannot be undone."):
+                raise SystemExit("Nothing was deleted.")
+            delete_logs(volume, logs)
+            print("Deleted.")
+    else:
+        print(f"Recording: {'on' if settings.get('activity_log', True) else 'off'}")
+        if os.environ.get("AI_VAULT_ACTIVITY") == "off":
+            print("           off in this Terminal, because AI_VAULT_ACTIVITY=off is set")
+        print(f"Keep logs: {keep_text(keep)}")
+        print(f"Stored:    {describe_logs(old_logs(volume, None)) if unlocked else 'unknown, the vault is locked'}")
+
+
 # ---------------------------------------------------------------- used by the shell commands
 
 
@@ -619,7 +798,18 @@ def record_files(path, changes):
 
 
 def command_start(args):
-    folder = os.path.join(os.environ["AI_VAULT_VOL"], "activity")
+    try:
+        settings = load_settings()
+    except ValueError:
+        sys.stderr.write(f"Activity is not recorded: {SETTINGS} is damaged.\n")
+        return
+    volume = os.environ["AI_VAULT_VOL"]
+    days = settings.get("activity_keep_days")
+    if days:
+        quiet(lambda: delete_logs(volume, old_logs(volume, days)))()
+    if not settings.get("activity_log", True):
+        return
+    folder = os.path.join(volume, "activity")
     try:
         os.mkdir(folder, 0o700)
     except FileExistsError:
@@ -686,6 +876,11 @@ def main():
     git = commands.add_parser("git", help="Record changed Git control files from stdin")
     git.add_argument("path")
     git.set_defaults(run=command_git)
+    logs = commands.add_parser("logs", prog="vault-logs", help="Settings of the activity log, and deleting old logs")
+    logs.add_argument("do", nargs="?", default="status", choices=("status", "on", "off", "keep", "preview", "clean"))
+    logs.add_argument("value", nargs="?", help="for keep: 1, 7 or 30 days, or forever")
+    logs.add_argument("--all", action="store_true", help="for preview and clean: all finished sessions")
+    logs.set_defaults(run=command_logs)
     args = parser.parse_args()
     try:
         args.run(args)

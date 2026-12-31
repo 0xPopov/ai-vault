@@ -187,7 +187,23 @@ You can also open the **ai-vault** app with Spotlight or keep it in the Dock. `.
 - **What is stored:** commands, file paths, web addresses, blocked requests, token counts, and the files that changed in a live folder. Prompts, answers, file contents and command output are not stored. Known keys and typical secrets in commands are replaced with `[hidden]`, but this is pattern matching: a password in an unusual form can stay visible.
 - **What you do not see:** With `--no-proxy` or an agent's own subscription sign-in, the AI traffic does not pass through your Mac, so you only see the session and its changed files. The list shows what the AI asked the agent to do. What a program does after it starts is not visible.
 - `ai-tmp` is recorded only while the vault is unlocked.
-- **Turn it off:** `export AI_VAULT_ACTIVITY=off`. **Delete the log:** `rm -r /Volumes/AIVault/activity`. Nothing is deleted automatically.
+
+**Choose what is kept.** Recording is on and logs are kept forever until you change it, on the **Controls** page or in Terminal:
+
+| Command | What it does |
+| :--- | :--- |
+| `vault-logs` | Shows the settings and how much is stored |
+| `vault-logs off` / `vault-logs on` | Stops or starts recording for new sessions. Isolation, proxy rules and Git warnings do not change |
+| `vault-logs keep 7` | Keeps logs for `1`, `7` or `30` days, or `forever`. Shows first how many old logs this will delete |
+| `vault-logs preview` | Lists the logs that are too old. Deletes nothing |
+| `vault-logs clean` | Deletes them now |
+| `vault-logs preview --all` / `vault-logs clean --all` | The same for all finished sessions. `clean --all` asks first |
+
+- Old logs are deleted when the next `vault`, `ai-tmp` or `vault-pull` session starts while the vault is unlocked. Their age counts from the last entry. Running sessions are never deleted.
+- With recording off, you cannot see later what an agent ran, which requests were blocked or which files changed.
+- `export AI_VAULT_ACTIVITY=off` still turns off recording for one Terminal. Old logs are then not deleted there either.
+- Deleting is not secure erasure: parts can stay on the encrypted disk or in backups of it.
+- The settings are in `~/.config/ai-vault/settings.json`. If that file is damaged, nothing is recorded or deleted.
 
 ---
 

@@ -17,6 +17,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.dont_write_bytecode = True
+os.environ["AI_VAULT_SETTINGS"] = "/nonexistent/ai-vault-settings.json"  # not the settings of this user
 sys.path.insert(0, str(ROOT / "bin"))
 import ai_vault_activity as activity  # noqa: E402
 
