@@ -23,6 +23,7 @@ import secrets
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import zlib
@@ -133,7 +134,7 @@ def describe_tool(name, arguments):
         raw = arguments
         try:
             arguments = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             arguments = raw
     if isinstance(arguments, str):
         patched = re.findall(r"^\*\*\* (Add|Update|Delete) File: (.+)$", arguments, re.M)
@@ -253,6 +254,24 @@ class Recorder:
             self.event("result", n=number, ok=ok)
 
 
+# Calls of one answer that are still arriving in pieces. MAX_PENDING_CALLS is for the whole session.
+MAX_CALL_BUFFER_BYTES = 1024 * 1024
+MAX_STREAM_CALLS = 64
+
+
+def text_size(value):
+    """Bytes of a value from an answer. JSON can hold half characters, which plain UTF-8 refuses."""
+    if value is None:
+        return 0
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    return len(text.encode("utf-8", "surrogatepass"))
+
+
+def call_index(value):
+    """The index of a call as part of a key. A list or object cannot be one, but must not hide its call."""
+    return value if value is None or isinstance(value, (int, float, str)) else json.dumps(value)
+
+
 class Exchange:
     """One request to an AI provider and its answer, read while it streams past."""
 
@@ -265,7 +284,9 @@ class Exchange:
         self.status = None
         self.tokens = {}
         self.unread = False
-        self._calls = {}  # calls that arrive in pieces
+        self._calls = {}  # calls that arrive in pieces: [id, name, pieces, input, bytes]
+        self._call_bytes = 0  # held in _calls now, not in the whole answer
+        self._stopped = False  # over a limit for calls. unread can also be set for a complete answer
         self._buffer = bytearray()
         self._searched = 0
         self._skip_line = False
@@ -315,10 +336,12 @@ class Exchange:
             if self._decoder is None:
                 self._text(chunk)
                 return
-            while chunk:
-                text = self._decoder.decompress(chunk, 1024 * 1024)
-                self._text(text)
-                chunk = self._decoder.unconsumed_tail
+            while chunk and not self.unread:
+                if self._decoder.eof:
+                    # Another gzip member. Anything else is an error here, so it is never collected.
+                    self._decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                self._text(self._decoder.decompress(chunk, 1024 * 1024))
+                chunk = self._decoder.unused_data if self._decoder.eof else self._decoder.unconsumed_tail
         except Exception:
             self.unread = True
 
@@ -331,15 +354,14 @@ class Exchange:
             self._buffer += data
             return
         self._buffer += data
-        while True:
+        while not self.unread:
             end = self._buffer.find(b"\n", self._searched)
             if end < 0:
                 self._searched = len(self._buffer)
-                if self._searched > MAX_PARSE_BYTES:
-                    self._buffer.clear()
-                    self._searched = 0
-                    self._skip_line = self.unread = True
-                return
+                if self._searched <= MAX_PARSE_BYTES:
+                    return
+                self._skip_line = self.unread = True
+                break
             line = bytes(self._buffer[:end]).strip()
             del self._buffer[: end + 1]
             self._searched = 0
@@ -347,17 +369,39 @@ class Exchange:
                 self._skip_line = False
             elif line.startswith(b"data:") and line[5:].strip() not in (b"", b"[DONE]"):
                 self._document(line[5:])
+        # The rest is not read: nothing after a limit may be recorded as if nothing were missing.
+        self._buffer.clear()
+        self._searched = 0
 
     @quiet
     def _document(self, text):
         document = json.loads(text)
         for item in document if isinstance(document, list) else [document]:
+            if self._stopped:
+                return
             if isinstance(item, dict):
                 self._read_answer(item)
 
     def _call(self, call_id, name, arguments):
         if name:
             self.recorder.call(call_id, name, arguments, self.agent)
+
+    def _hold(self, entry, *added):
+        """Count what was just added to a buffered call. Too much: record what is there and stop."""
+        size = sum(map(text_size, added))
+        entry[4] += size
+        self._call_bytes += size
+        if self._call_bytes > MAX_CALL_BUFFER_BYTES:
+            self._stop_calls()
+
+    def _stop_calls(self):
+        """Over a limit. Dropping the calls instead would let an agent hide them behind a flood."""
+        self._flush_calls()
+        self._stopped = self.unread = True
+
+    def _flush_calls(self):
+        for key in list(self._calls):
+            self._complete(key)
 
     def _usage(self, usage):
         if not isinstance(usage, dict):
@@ -391,13 +435,23 @@ class Exchange:
         elif kind == "content_block_start":
             block = item.get("content_block") or {}
             if block.get("type") in ("tool_use", "server_tool_use"):
-                self._calls[item.get("index")] = [block.get("id"), block.get("name"), [], block.get("input")]
+                index = call_index(item.get("index"))
+                self._complete(index)  # an index that is used again: record the call it held
+                if len(self._calls) >= MAX_STREAM_CALLS:
+                    self._stop_calls()
+                    return
+                entry = self._calls[index] = [block.get("id"), block.get("name"), [], block.get("input"), 0]
+                self._hold(entry, index, *entry[:2], entry[3])
         elif kind == "content_block_delta":
             delta = item.get("delta") or {}
-            if delta.get("type") == "input_json_delta" and item.get("index") in self._calls:
-                self._calls[item["index"]][2].append(str(delta.get("partial_json", "")))
+            if delta.get("type") == "input_json_delta":
+                entry = self._calls.get(call_index(item.get("index")))
+                piece = str(delta.get("partial_json", ""))
+                if entry and piece:
+                    entry[2].append(piece)
+                    self._hold(entry, piece)
         elif kind == "content_block_stop":
-            self._complete(item.get("index"))
+            self._complete(call_index(item.get("index")))
         elif kind == "message_delta":
             self._usage(item.get("usage"))
         elif kind == "message":
@@ -428,11 +482,25 @@ class Exchange:
                     self._call(call.get("id"), function.get("name"), function.get("arguments"))
                 for call in (choice.get("delta") or {}).get("tool_calls") or []:
                     function = call.get("function") or {}
-                    entry = self._calls.setdefault(
-                        ("chat", choice.get("index"), call.get("index")), [None, None, [], None])
-                    entry[0] = entry[0] or call.get("id")
-                    entry[1] = entry[1] or function.get("name")
-                    entry[2].append(function.get("arguments") or "")
+                    indexes = call_index(choice.get("index")), call_index(call.get("index"))
+                    call_key = ("chat", *indexes)
+                    pieces = [str(function["arguments"])] if function.get("arguments") else []
+                    added = list(pieces)
+                    entry = self._calls.get(call_key)
+                    if entry is None:
+                        if len(self._calls) >= MAX_STREAM_CALLS:
+                            self._stop_calls()
+                            return
+                        entry = self._calls[call_key] = [None, None, [], None, 0]
+                        added.extend(indexes)
+                    entry[2].extend(pieces)
+                    for place, value in enumerate((call.get("id"), function.get("name"))):
+                        if value and not entry[place]:
+                            entry[place] = value
+                            added.append(value)
+                    self._hold(entry, *added)
+                    if self._stopped:
+                        return
         # Gemini
         elif isinstance(item.get("candidates"), list) or "usageMetadata" in item:
             self.model = item.get("modelVersion") or self.model
@@ -451,9 +519,11 @@ class Exchange:
         elif kind in ("local_shell_call", "shell_call", "web_search_call"):
             self._call(item.get("call_id"), kind, item.get("action"))
 
+    @quiet  # one strange call must not keep the others out of the log
     def _complete(self, key):
         entry = self._calls.pop(key, None)
         if entry:
+            self._call_bytes -= entry[4]
             text = "".join(entry[2])
             self._call(entry[0], entry[1], text if text.strip() else entry[3])
 
@@ -464,12 +534,189 @@ class Exchange:
         self._finished = True
         if not self._stream and self._buffer:
             self._document(bytes(self._buffer))
-        for key in list(self._calls):
-            self._complete(key)
+        self._flush_calls()
         self.recorder.event(
             "model", provider=self.provider, model=self.recorder.text(self.model, 80) if self.model else None,
             agent=self.agent, status=self.status, ms=int((time.time() - self.started) * 1000),
             unread=True if self.unread else None, **self.tokens)
+
+
+# ---------------------------------------------------------------- settings and deleting old logs
+
+SETTINGS = os.environ.get("AI_VAULT_SETTINGS") or os.path.expanduser("~/.config/ai-vault/settings.json")
+KEEP_DAYS = (1, 7, 30)  # without a setting, logs are kept forever
+DAY_SECONDS = 24 * 3600
+LOG_FILE = re.compile(rf"({SESSION_ID.pattern})\.jsonl(\.files)?")
+
+
+def load_settings():
+    """The whole settings file. Raises ValueError if it is damaged: do not guess about recording or deleting."""
+    try:
+        with open(SETTINGS, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except FileNotFoundError:
+        return {}
+    keep = data.get("activity_keep_days") if isinstance(data, dict) else ""
+    if keep is not None and (type(keep) is not int or keep not in KEEP_DAYS) or \
+            type(data.get("activity_log", True)) is not bool:
+        raise ValueError("damaged settings")
+    return data
+
+
+def save_settings(**changes):
+    """Other settings in the file stay. None removes a setting."""
+    data = {k: v for k, v in {**load_settings(), **changes}.items() if v is not None}
+    path = os.path.realpath(SETTINGS)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, new = tempfile.mkstemp(dir=os.path.dirname(path))  # private to this user
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=2)
+        os.replace(new, path)
+    except BaseException:
+        os.unlink(new)
+        raise
+
+
+def open_folder(volume):
+    """Everything below works relative to this folder, so a link can never lead out of it."""
+    return os.open(os.path.join(volume, "activity"), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+
+def is_active(folder, session):
+    """True if the session may still be running. When in doubt, the log is kept."""
+    try:
+        fd = os.open(session + ".jsonl", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+    except FileNotFoundError:
+        return False  # only the file list of an interrupted session is left
+    except OSError:
+        return True
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(fd)
+        first = handle.readline(65536)
+        handle.seek(max(0, info.st_size - 65536))
+        if re.search(rb'^\{"t":[0-9]+,"k":"end"', handle.read(), re.M):
+            return False
+    try:
+        pid = int(json.loads(first)["pid"])
+        if pid <= 0:
+            raise ValueError
+        os.kill(pid, 0)  # only asks if the process exists
+        return True
+    except PermissionError:
+        return True  # it exists
+    except (ProcessLookupError, OverflowError):
+        return False
+    except (KeyError, TypeError, ValueError):
+        return time.time() - info.st_mtime < DAY_SECONDS  # unreadable: it may just be starting
+
+
+def old_logs(volume, days):
+    """[(file name, size, last written)] of finished sessions older than days, or of all with None."""
+    found = []
+    try:
+        folder = open_folder(volume)
+    except FileNotFoundError:
+        return found
+    try:
+        for name in sorted(os.listdir(folder)):
+            match = LOG_FILE.fullmatch(name)
+            if not match:
+                continue
+            try:
+                info = os.stat(name, dir_fd=folder, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(info.st_mode) or days and time.time() - info.st_mtime <= days * DAY_SECONDS:
+                continue
+            if not is_active(folder, match[1]):
+                found.append((name, info.st_size, info.st_mtime))
+    finally:
+        os.close(folder)
+    return found
+
+
+def delete_logs(volume, logs):
+    if not logs:
+        return
+    folder = open_folder(volume)
+    try:
+        for name, _, _ in logs:
+            try:
+                os.unlink(name, dir_fd=folder)
+            except FileNotFoundError:
+                pass
+    finally:
+        os.close(folder)
+
+
+def describe_logs(logs):
+    dates = [time.strftime("%Y-%m-%d", time.localtime(when)) for _, _, when in sorted(logs, key=lambda log: log[2])]
+    count = len({LOG_FILE.fullmatch(name)[1] for name, _, _ in logs})
+    size = sum(size for _, size, _ in logs)
+    return f"{count} session log{'' if count == 1 else 's'} ({max(1, size // 1024)} KB, " \
+           f"last used {dates[0]} to {dates[-1]})" if logs else "no logs"
+
+
+def keep_text(days):
+    return "forever" if not days else "1 day" if days == 1 else f"{days} days"
+
+
+def confirm(question):
+    print(f"{question} [y/N] ", end="", flush=True)
+    return sys.stdin.readline().strip().lower() in ("y", "yes")
+
+
+def command_logs(args):
+    volume = os.environ["AI_VAULT_VOL"]
+    unlocked = os.path.isdir(volume)
+    try:
+        settings = load_settings()
+    except ValueError:
+        raise SystemExit(f"{SETTINGS} is damaged. Nothing is recorded or deleted until you repair or remove it.") from None
+    keep = settings.get("activity_keep_days")
+    if args.do in ("on", "off"):
+        save_settings(activity_log=args.do == "on")
+        print(f"The activity log is {args.do} for new sessions. Sessions that run now do not change.")
+        if args.do == "off":
+            print("vault-ui will not show new sessions. Existing logs stay. Isolation, the proxy rules and the Git "
+                  "warnings work as before.")
+    elif args.do == "keep":
+        if args.value not in ("1", "7", "30", "forever"):
+            raise SystemExit("Usage: vault-logs keep <1|7|30|forever>   (days)")
+        days = None if args.value == "forever" else int(args.value)
+        if days and days != keep:
+            logs = old_logs(volume, days) if unlocked else None
+            if logs is None:
+                print("The vault is locked, so existing logs cannot be counted.")
+            elif logs:
+                print(f"This deletes {describe_logs(logs)} when the next session starts.")
+            if (logs is None or logs) and not confirm(f"Keep logs for {keep_text(days)} only?"):
+                raise SystemExit("Nothing was changed.")
+        save_settings(activity_keep_days=days)
+        print(f"Logs are kept for {keep_text(days)}." if days else "Logs are kept forever.")
+    elif args.do in ("preview", "clean"):
+        if not unlocked:
+            raise SystemExit("The vault is locked. Nothing was deleted.")
+        if not keep and not args.all:
+            raise SystemExit("Logs are kept forever, so none are old. Use --all, or first: vault-logs keep <1|7|30>")
+        logs = old_logs(volume, None if args.all else keep)
+        kind = "All finished sessions" if args.all else f"Older than {keep_text(keep)}"
+        print(f"{kind}: {describe_logs(logs)}. Running sessions are kept.")
+        if args.do == "preview":
+            for name, _, _ in logs:
+                print("  " + name)
+        elif logs:
+            if args.all and not confirm("Delete them? This cannot be undone."):
+                raise SystemExit("Nothing was deleted.")
+            delete_logs(volume, logs)
+            print("Deleted.")
+    else:
+        print(f"Recording: {'on' if settings.get('activity_log', True) else 'off'}")
+        if os.environ.get("AI_VAULT_ACTIVITY") == "off":
+            print("           off in this Terminal, because AI_VAULT_ACTIVITY=off is set")
+        print(f"Keep logs: {keep_text(keep)}")
+        print(f"Stored:    {describe_logs(old_logs(volume, None)) if unlocked else 'unknown, the vault is locked'}")
 
 
 # ---------------------------------------------------------------- used by the shell commands
@@ -551,7 +798,18 @@ def record_files(path, changes):
 
 
 def command_start(args):
-    folder = os.path.join(os.environ["AI_VAULT_VOL"], "activity")
+    try:
+        settings = load_settings()
+    except ValueError:
+        sys.stderr.write(f"Activity is not recorded: {SETTINGS} is damaged.\n")
+        return
+    volume = os.environ["AI_VAULT_VOL"]
+    days = settings.get("activity_keep_days")
+    if days:
+        quiet(lambda: delete_logs(volume, old_logs(volume, days)))()
+    if not settings.get("activity_log", True):
+        return
+    folder = os.path.join(volume, "activity")
     try:
         os.mkdir(folder, 0o700)
     except FileExistsError:
@@ -618,6 +876,11 @@ def main():
     git = commands.add_parser("git", help="Record changed Git control files from stdin")
     git.add_argument("path")
     git.set_defaults(run=command_git)
+    logs = commands.add_parser("logs", prog="vault-logs", help="Settings of the activity log, and deleting old logs")
+    logs.add_argument("do", nargs="?", default="status", choices=("status", "on", "off", "keep", "preview", "clean"))
+    logs.add_argument("value", nargs="?", help="for keep: 1, 7 or 30 days, or forever")
+    logs.add_argument("--all", action="store_true", help="for preview and clean: all finished sessions")
+    logs.set_defaults(run=command_logs)
     args = parser.parse_args()
     try:
         args.run(args)

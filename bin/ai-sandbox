@@ -13,7 +13,9 @@ AI_VAULT_SERVICES="${AI_VAULT_SERVICES:-$HOME/.config/ai-vault/services.json}"
 
 service_names() {
   echo github
-  if [[ -f "$AI_VAULT_SERVICES" ]]; then jq -r 'keys[] | select(. != "github")' "$AI_VAULT_SERVICES"; fi
+  if [[ -f "$AI_VAULT_SERVICES" ]]; then
+    jq -r 'keys[] | select(. != "github" and test("^[a-z][a-z0-9-]{0,30}$"))' "$AI_VAULT_SERVICES"
+  fi
 }
 
 has_key_command() {
@@ -66,6 +68,11 @@ cmd_keys() {
         echo "Nothing saved: the key must be 1 to 1000 plain characters." >&2
         return 1
       fi
+      # An empty account matches the items of every account, and ai-proxy never reads one.
+      if [[ -z "${USER:-}" || "$USER" == *[\"\'\\[:space:][:cntrl:]]* || ! "$env_var" =~ ^[A-Z0-9_]+$ ]]; then
+        echo "Nothing saved: invalid account or service identifier for Keychain." >&2
+        return 1
+      fi
       printf 'add-generic-password -U -a "%s" -s "ai-sandbox:%s" -X %s\n' "$USER" "$env_var" \
         "$(printf '%s' "$value" | od -An -v -tx1 | tr -d ' \n')" | security -i >/dev/null || true
       if [[ "$(security find-generic-password -a "$USER" -s "ai-sandbox:$env_var" -w)" != "$value" ]]; then
@@ -82,17 +89,26 @@ cmd_keys() {
       fi
       local env_var
       env_var="$(provider_to_env "$prov")"
+      if [[ -z "${USER:-}" ]]; then
+        echo "Nothing removed: USER is not set, so the Keychain account is unknown." >&2
+        return 1
+      fi
       security delete-generic-password -a "$USER" -s "ai-sandbox:$env_var" >/dev/null 2>&1 || true
       echo "Removed $prov key from macOS Keychain."
       ;;
     list|ls)
       printf "%-12s %-22s %s\n" "PROVIDER" "KEYCHAIN SERVICE" "STATUS"
-      for prov in anthropic openai gemini openrouter ollama $(service_names); do
+      local -a provs=(anthropic openai gemini openrouter ollama)
+      local svc
+      while IFS= read -r svc; do
+        [[ -n "$svc" ]] && provs+=("$svc")
+      done < <(service_names)
+      for prov in "${provs[@]}"; do
         local env_var status_str
         env_var="$(provider_to_env "$prov")"
         if [[ "$env_var" == AI_VAULT_SERVICE_* ]] && has_key_command "$prov"; then
           status_str="key_command (not checked)"
-        elif security find-generic-password -a "$USER" -s "ai-sandbox:$env_var" >/dev/null 2>&1; then
+        elif [[ -n "${USER:-}" ]] && security find-generic-password -a "$USER" -s "ai-sandbox:$env_var" >/dev/null 2>&1; then
           status_str="configured (Keychain)"
         else
           status_str="not set"
@@ -284,9 +300,14 @@ cmd_ui() {
   python3 -I "$SCRIPT_DIR/ai-vault-ui.py" "$@"
 }
 
+cmd_logs() {
+  export AI_VAULT_VOL
+  python3 -I "$SCRIPT_DIR/ai_vault_activity.py" logs "$@"
+}
+
 # A small app with the ai-vault icon that opens the dashboard. It only runs this checkout, so it needs no updates.
 cmd_app() {
-  local app="${1:-$HOME/Applications}/ai-vault.app" id=ai-vault.dashboard contents plist volume=""
+  local app="${1:-$HOME/Applications}/ai-vault.app" id=ai-vault.dashboard contents plist
   contents="$app/Contents"
   plist="$contents/Info.plist"
   if [[ -L "$app" ]] ||
@@ -305,12 +326,20 @@ cmd_app() {
   plutil -insert LSUIElement -bool true "$plist"  # it only opens the browser
   plutil -insert LSArchitecturePriority -json "[\"arm64\"]" "$plist"  # else macOS asks for Rosetta to run a script
   cp "$REPO_ROOT/ui/icon.icns" "$contents/Resources/icon.icns"
-  # Finder does not read ~/.zshrc, so keep another vault volume here.
-  if [[ "$AI_VAULT_VOL" != /Volumes/AIVault ]]; then volume="export AI_VAULT_VOL=$(printf %q "$AI_VAULT_VOL")"; fi
+  # Finder does not read ~/.zshrc, so keep custom vault paths here.
+  local env_lines=""
+  if [[ "$AI_VAULT_VOL" != /Volumes/AIVault ]]; then
+    env_lines+="export AI_VAULT_VOL=$(printf %q "$AI_VAULT_VOL")"$'\n'
+  fi
+  if [[ "$AI_VAULT_LIMA" != "$AI_VAULT_VOL/lima" ]]; then
+    env_lines+="export AI_VAULT_LIMA=$(printf %q "$AI_VAULT_LIMA")"$'\n'
+  fi
+  if [[ "$AI_VAULT_BUNDLE" != "$HOME/.ai-vault.sparsebundle" ]]; then
+    env_lines+="export AI_VAULT_BUNDLE=$(printf %q "$AI_VAULT_BUNDLE")"$'\n'
+  fi
   cat > "$contents/MacOS/ai-vault" <<APP
 #!/bin/bash
-$volume
-$(printf %q "$SCRIPT_DIR/ai-sandbox") ui && exit
+${env_lines}$(printf %q "$SCRIPT_DIR/ai-sandbox") ui && exit
 /usr/bin/osascript -e 'display alert "ai-vault could not open the dashboard" message "If you moved the ai-vault folder, run install.sh in it again. Otherwise run vault-ui in Terminal to see the error."' >/dev/null
 exit 1
 APP
@@ -378,6 +407,7 @@ main() {
     upgrade)         cmd_upgrade "$@" ;;
     ls)              cmd_ls "$@" ;;
     ui)              cmd_ui "$@" ;;
+    logs)            cmd_logs "$@" ;;
     app)             cmd_app "$@" ;;
     container-net)   cmd_container_net "$@" ;;
     *)
@@ -393,6 +423,7 @@ Subcommands:
   app [folder]                    Create ai-vault.app, which opens the dashboard (default: ~/Applications)
   ls                              List all VMs inside the encrypted AI Vault
   ui [--demo]                     Open the activity dashboard in your browser
+  logs [on|off|keep|preview|clean]  Settings of the activity log, and deleting old logs
   container-net                   Print Apple container default gateway & subnet
 EOF
       ;;

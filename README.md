@@ -155,7 +155,7 @@ Need a quick, disposable sandbox that vanishes as soon as you quit?
 | `ai-tmp --copy --apply` | Same, and automatically copy safe changes back to your Mac on exit |
 | `ai-tmp shell` | Drop into `bash` instead of OpenCode |
 
-When returning files from `ai-tmp --copy`, devices, special files (FIFOs/sockets), and `.git` entries (any letter case) are always skipped. If `--apply` hits an error, your edited copy is kept and its path is printed so nothing is lost. Files on the exclusion list (`config/copy-excludes` and `.vaultignore`) are never applied; if the agent created some, the copy is kept too.
+When returning files from `ai-tmp --copy`, devices, special files (FIFOs/sockets), and `.git` entries (any letter case) are always skipped. Links on your Mac that point outside the project, and special files, are not copied in; `ai-tmp` lists them and leaves them alone on return. Before anything is applied, by `--apply` or by the printed command, the copy is checked for disguised `.git` names and for names that would replace an excluded file on your Mac. If `--apply` hits an error, your edited copy is kept and its path is printed so nothing is lost. Files on the exclusion list (`config/copy-excludes` and `.vaultignore`) are never applied; if the agent created some, the copy is kept too.
 
 ---
 
@@ -199,7 +199,23 @@ You can also open the **ai-vault** app with Spotlight or keep it in the Dock. `.
 - **What is stored:** commands, file paths, web addresses, blocked requests, token counts, and the files that changed in a live folder. Prompts, answers, file contents and command output are not stored. Known keys and typical secrets in commands are replaced with `[hidden]`, but this is pattern matching: a password in an unusual form can stay visible.
 - **What you do not see:** With `--no-proxy` or an agent's own subscription sign-in, the AI traffic does not pass through your Mac, so you only see the session and its changed files. The list shows what the AI asked the agent to do. What a program does after it starts is not visible.
 - `ai-tmp` is recorded only while the vault is unlocked.
-- **Turn it off:** `export AI_VAULT_ACTIVITY=off`. **Delete the log:** `rm -r /Volumes/AIVault/activity`. Nothing is deleted automatically.
+
+**Choose what is kept.** Recording is on and logs are kept forever until you change it, on the **Controls** page or in Terminal:
+
+| Command | What it does |
+| :--- | :--- |
+| `vault-logs` | Shows the settings and how much is stored |
+| `vault-logs off` / `vault-logs on` | Stops or starts recording for new sessions. Isolation, proxy rules and Git warnings do not change |
+| `vault-logs keep 7` | Keeps logs for `1`, `7` or `30` days, or `forever`. Shows first how many old logs this will delete |
+| `vault-logs preview` | Lists the logs that are too old. Deletes nothing |
+| `vault-logs clean` | Deletes them now |
+| `vault-logs preview --all` / `vault-logs clean --all` | The same for all finished sessions. `clean --all` asks first |
+
+- Old logs are deleted when the next `vault`, `ai-tmp` or `vault-pull` session starts while the vault is unlocked. Their age counts from the last entry. Running sessions are never deleted.
+- With recording off, you cannot see later what an agent ran, which requests were blocked or which files changed.
+- `export AI_VAULT_ACTIVITY=off` still turns off recording for one Terminal. Old logs are then not deleted there either.
+- Deleting is not secure erasure: parts can stay on the encrypted disk or in backups of it.
+- The settings are in `~/.config/ai-vault/settings.json`. If that file is damaged, nothing is recorded or deleted.
 
 ---
 
@@ -232,7 +248,7 @@ vault-pull --apply --delete <dir>   # Same, plus apply deletions listed in the p
 - **Review before applying (works offline):** `vault-pull` saves a frozen snapshot (`files/` + `receipt.json`) and checks that your Mac folder hasn't changed since the copy or last apply. `vault-pull --apply <stage-dir>` verifies the snapshot wasn't altered after preview, applies it without touching the VM, and updates the host baseline.
 - **Automatic exclusions:** Common secrets and build folders (`.env*`, `.ssh/`, `.aws/`, `.kube/`, `.gnupg/`, `*.tfstate`, `.git/config`, `.git/hooks/`, `*.p8`, `*.p12`, `node_modules/`, `/build/`, `/dist/`, `/DerivedData/`, `.DS_Store`, `xcuserdata/`, etc.) are skipped automatically via `config/copy-excludes`.
   - Run `vault-copy-excludes` to see exactly what will be skipped.
-  - Add project-specific exclusion patterns in a `.vaultignore` file (plain patterns only—no symlinks or rsync filter directives like `!`, `+ `, or `- `). `.vaultignore` and `.git` are never pulled back from the VM.
+  - Add project-specific exclusion patterns in a `.vaultignore` file (plain patterns only—no symlinks or rsync filter directives like `!`, `+ `, or `- `). Letters match in any case, as macOS file systems do. `.vaultignore` and `.git` are never pulled back from the VM.
   - These are filename rules, not secret scanners—always check your repo before copying.
 
 ---
@@ -291,7 +307,7 @@ Example `~/.config/ai-vault/services.json`:
   git -c http.extraHeader="Authorization: Bearer $AI_VAULT_TOKEN" clone "$AI_VAULT_MY_REPO_GIT_URL" my-repo
   ```
 - **Important guardrails:**
-  - Keep `services.json` outside any project folder—`vault` and `ai-tmp` refuse to run if the project contains it or if it has a hard link.
+  - Keep `services.json` outside any project folder—`vault` and `ai-tmp` refuse to run if the project contains it or a symbolic link that leads to it, or if it has a hard link.
   - Query strings and request bodies aren't inspected (so GraphQL cannot be restricted to read-only), and the proxy protects **keys**, not response data.
   - Not supported: databases, AWS SigV4 signing, `gh` CLI, and `ai-tmp`.
 
@@ -322,6 +338,10 @@ Add `key_command` to a service instead of running `ai-keys set`. Your Mac runs t
 - **No shell:** `~`, `$HOME` and pipes don't work. Relative paths start from your home folder. The command must print only the key.
 - **Runs on your Mac with your permissions:** Never point it at a program or script in a folder that a VM mounts.
 - **GitHub and AI providers:** The `github` entry takes only `key_command`; you still start with `--github owner/repo`. AI provider keys still come only from Keychain.
+
+---
+
+**Two agents on one project:** [docs/two-agents.md](docs/two-agents.md) shows how one agent writes and another one reviews.
 
 ---
 
@@ -367,7 +387,7 @@ vault-rm --os macos                         # Delete this project's macOS VM
 - **Verified shutdown:** `vault-stop --all` confirms every VM actually stopped, and `vault-lock` refuses to eject `/Volumes/AIVault` if any VM fails to shut down.
 
 - **Live mounts are for code you trust:** The Git check runs when your session ends. It cannot stop your editor or shell prompt from running Git during the session, and the VM keeps running afterwards, so a background process can still write to the folder. Run `vault-stop` before you rely on the check, and use `--copy` for untrusted repos.
-- **Refused folders:** `/`, your home folder and everything above it, `~/Library`, credential folders such as `~/.ssh`, `~/.aws` and `~/.gnupg`, and the vault itself. Your `ai-vault` installation can only be used with `--copy`, because your shell runs its code.
+- **Refused folders:** `/`, your home folder and everything above it, `/System`, `~/Library` (except folders inside iCloud Drive and `~/Library/CloudStorage`), credential folders such as `~/.ssh`, `~/.aws` and `~/.gnupg`, and the vault itself. Your `ai-vault` installation can only be used with `--copy`, because your shell runs its code.
 - **Proxy limits:** Request bodies over 64 MB, malformed requests and more than 64 connections at once are refused.
 
 For the full threat model, trust zones, and route allowlists, see [docs/architecture.md](docs/architecture.md).

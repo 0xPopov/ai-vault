@@ -116,7 +116,11 @@ async function refresh() {
     const next = await ask("/api/state");
     let changed = false;
     if (open && !next.locked) changed = await readEvents(open);
-    if (open && next.locked) open.events = [];
+    if (open && next.locked) {
+      open.events = [];
+      open.offset = 0;
+      open.calls.clear();
+    }
     state = next;
     stopped("");
     const print = JSON.stringify([next.locked, next.sessions, next.machines, next.setup, next.job, next.mismatches]);
@@ -157,7 +161,7 @@ function addEvent(target, event) {
     return;
   }
   const last = target.events[target.events.length - 1];
-  if (event.k === "blocked" && last && last.k === "blocked" && last.path === event.path && last.method === event.method) {
+  if (event.k === "blocked" && last && last.k === "blocked" && last.path === event.path && last.method === event.method && last.reason === event.reason) {
     last.times = (last.times || 1) + 1;
     return;
   }
@@ -273,7 +277,7 @@ const MORE = [
   ["rebind", "Switch from copy to folder", "vault --rebind", "Lets the machine change your real folder from now on.", BASE],
   ["excludes", "Files that are never copied", "vault-copy-excludes", "Lists the secrets and settings that stay on your Mac."],
   ["macos-base", "Set up a macOS machine", "vault-init-base --os macos", "Experimental. A large download, with some steps by hand.", "vault"],
-  ["macos", "Open a macOS machine", "vault --os macos", "Experimental. Works on a copy of a project.", MAC],
+  ["macos", "Open a macOS machine", "vault --os macos --no-proxy", "Experimental. Works on a copy of a project.", MAC],
   ["macos-pull", "Get changes from macOS", "vault-pull --os macos", "Experimental. Brings changes to a separate folder.", MAC],
 ];
 const busy = () => Boolean(state && state.job && ["asking", "running"].includes(state.job.state));
@@ -347,6 +351,7 @@ function drawControl() {
         el("span", { class: "buttons" }, keys[name] ? [button("Replace", "key-set", name), button("Remove", "key-remove", name, { danger: true })]
           : button("Add key", "key-set", name, { main: next === 4 && name === "anthropic" })))))),
     unlocked && list.length ? machines(true) : "",
+    logSettings(),
     el("section", {}, el("h2", {}, "Agents"), el("p", { class: "quiet" }, "You talk to agents in Terminal, so these buttons open a Terminal window. You do not have to type a command."),
       AGENTS.map(([title, entries]) => [el("h3", { class: "group" }, title), choices(entries)]),
       el("details", { class: "more", open: moreOpen, ontoggle: (e) => { moreOpen = e.target.open; } }, el("summary", { "data-focus": "more" }, "More commands"), choices(MORE))));
@@ -354,6 +359,20 @@ function drawControl() {
   const output = main.querySelector(".job pre");
   if (output) output.scrollTop = output.scrollHeight;
 }
+
+function logSettings() {
+  const logs = state.setup.logs, row = (name, value, ...buttons) => el("li", {}, el("span", { class: "name" }, name), el("span", { class: "quiet" }, value), el("span", { class: "buttons" }, buttons));
+  if (!logs) return el("section", {}, el("h2", {}, "Activity log"), el("p", { class: "note", role: "alert" }, icon("warning", "warning"), "The settings file is damaged, so nothing is recorded or deleted. Run vault-logs in Terminal to see which file it is."));
+  const words = (days) => !days ? "Forever" : days === 1 ? "1 day" : `${days} days`, off = state.locked;
+  return el("section", {}, el("h2", {}, "Activity log"), el("p", { class: "quiet" }, "The log is in your encrypted vault. It lists commands, file names and web addresses. Known keys are hidden, but an unusual secret in a command can stay visible."),
+    el("ul", { class: "card list keys logs" },
+      row("Record sessions", logs.on ? "On" : "Off: new sessions are not listed", logs.on ? button("Turn off", "log", "off", { about: "activity log" }) : button("Turn on", "log", "on", { main: true, about: "activity log" })),
+      row("Keep logs", words(logs.keep), [1, 7, 30, null].filter((days) => days !== logs.keep).map((days) => button(words(days), "log-keep", String(days || "forever"), { about: "keep logs" }))),
+      logs.keep ? row("Old logs", "Deleted when a session starts", button("Preview", "log-preview", "old", { off, about: "old logs" }), button("Delete now", "log-clean", "old", { off, danger: true, about: "old logs" })) : null,
+      row("All logs", "Running sessions are kept", button("Preview", "log-preview", "all", { off, about: "all logs" }), button("Delete all", "log-clean", "all", { off, danger: true, about: "all logs" }))));
+}
+
+const logNote = () => state.setup.logs && state.setup.logs.on ? "" : el("p", { class: "note" }, icon("info"), el("span", {}, "New sessions are not recorded. You can change this on the ", el("a", { href: "#/control" }, "Controls"), " page."));
 
 function problems(s) {
   const found = [];
@@ -389,7 +408,7 @@ const tile = (label, value, sub, mark) => el("div", { class: "card tile" },
 function drawOverview() {
   const main = $("main"), sessions = chosenSessions(), agents = sessions.filter((s) => s.where !== "pull");
   if (!state.sessions.length) {
-    main.replaceChildren(el("h1", {}, "No activity yet"), el("p", { class: "empty" }, "Start an agent on the ", el("a", { href: "#/control" }, "Controls"), " page. It appears here while it works."), machines());
+    main.replaceChildren(el("h1", {}, "No activity yet"), logNote(), el("p", { class: "empty" }, "Start an agent on the ", el("a", { href: "#/control" }, "Controls"), " page. It appears here while it works."), machines());
     return;
   }
   const sum = (pick) => sessions.reduce((total, s) => total + pick(s), 0);
@@ -397,7 +416,7 @@ function drawOverview() {
   const running = agents.filter((s) => s.state === "running").length, blocked = sum((s) => s.counts.blocked || 0);
   const warned = sessions.flatMap((s) => problems(s).map((p) => [s, ...p]));
   main.replaceChildren(
-    el("h1", {}, "What your agents did"),
+    el("h1", {}, "What your agents did"), logNote(),
     el("div", { class: "tiles" },
       tile("Running now", number(running), plural(agents.length, "session") + " in this period", running ? el("span", { class: "dot running" }) : null),
       tile("Actions", number(buckets.reduce((n, b) => n + b.total, 0)), "commands, edits, reads, web"),

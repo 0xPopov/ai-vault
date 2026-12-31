@@ -122,7 +122,10 @@ with Session("--no-ai-keys", "--service", "my-api", "--service", "git") as s:
     assert CAP not in str(headers) and "override" not in str(headers) and "x-http-method" not in headers, headers
     assert s.request("POST", "/my-api/things", body=b'{"a":1}')[0] == 200
     assert received[-1][3] == b'{"a":1}'
-    assert s.request("GET", "/my-api/list/")[0] == 200
+    assert s.request("GET", "/my-api/list/?key=item-1&page=2")[0] == 200
+    assert received[-1][:2] == ("GET", "/v1/acct/42/list/?key=item-1&page=2"), received[-1]
+    assert s.request("GET", f"/my-api/list/?key={CAP}&page=2")[0] == 200
+    assert received[-1][:2] == ("GET", "/v1/acct/42/list/?page=2"), received[-1]
     assert s.request("GET", "/git/info/refs?service=git-upload-pack")[0] == 200
     assert received[-1][2]["authorization"] == "Basic " + base64.b64encode(b"bot:REAL-git").decode()
     count = len(received)
@@ -131,6 +134,14 @@ with Session("--no-ai-keys", "--service", "my-api", "--service", "git") as s:
         assert status == 403 and b"allowed" in body and b"REAL" not in body, (method, path, status, body)
     assert s.request("POST", "/anthropic/v1/messages")[0] == 403
     assert len(received) == count, "A denied request reached the API"
+
+# Malformed --keys-stdin payloads fail cleanly without Python tracebacks.
+for bad_stdin in ("[]", "{}"):
+    p = subprocess.Popen([sys.executable, str(ROOT / "bin/ai-proxy"), "--no-ai-keys", "--keys-stdin",
+                          "--service", "my-api"], env=base_env, text=True,
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    out, err = p.communicate(bad_stdin, timeout=5)
+    assert p.returncode == 1 and "Traceback" not in err and "[ai-proxy] Error:" in err, (bad_stdin, p.returncode, err)
 
 # An unusable key must not come back to the guest inside an error message.
 with Session("--github", "octo/demo", keys={"AI_VAULT_SERVICE_GITHUB": "REAL\nkey"}) as s:

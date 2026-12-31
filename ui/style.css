@@ -167,6 +167,7 @@ body.control main > * { max-width: 940px; margin-left: auto; margin-right: auto;
 .step.done .mark { border-color: transparent; background: color-mix(in srgb, var(--good) 18%, transparent); }
 .keys { margin-top: 12px; }
 .keys li { display: grid; grid-template-columns: 110px minmax(0, 1fr) auto; gap: 10px; align-items: center; padding: 7px 16px; }
+@media (max-width: 600px) { .logs li { grid-template-columns: 1fr; gap: 6px; } .logs .buttons { justify-content: flex-start; } }
 .job, .control main > .note { position: sticky; top: 0; z-index: 2; margin-top: 16px; box-shadow: 0 6px 20px rgba(0, 0, 0, .12); }
 .job .line { display: flex; align-items: center; gap: 10px; }
 .job .line .button { margin-left: auto; }

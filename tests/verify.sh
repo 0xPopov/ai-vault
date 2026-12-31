@@ -155,6 +155,7 @@ python3 "$REPO_ROOT/tests/verify-services.py" && pass "GitHub and custom service
 zsh "$REPO_ROOT/tests/verify-services.zsh" && pass "vault --github/--service session wiring" || fail "vault --github/--service session wiring"
 zsh "$REPO_ROOT/tests/verify-app.zsh" && pass "ai-vault app" || fail "ai-vault app"
 python3 "$REPO_ROOT/tests/verify-activity.py" && pass "activity log and dashboard" || fail "activity log and dashboard"
+python3 "$REPO_ROOT/tests/verify-logs.py" && pass "activity log settings and deletion" || fail "activity log settings and deletion"
 python3 "$REPO_ROOT/tests/verify-actions.py" && pass "dashboard buttons" || fail "dashboard buttons"
 zsh "$REPO_ROOT/tests/verify-activity.zsh" && pass "activity log of vault and ai-tmp sessions" || fail "activity log of vault and ai-tmp sessions"
 

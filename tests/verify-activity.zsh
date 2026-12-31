@@ -8,6 +8,7 @@ tmp=${tmp:A}
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/project" "$tmp/bin" "$tmp/run" "$tmp/vault"
 cd "$tmp/project"
+export AI_VAULT_SETTINGS="$tmp/settings.json"
 export AI_VAULT_VOL="$tmp/vault" AI_VAULT_LIMA="$tmp/vault/lima" AI_VAULT_MODE=project AI_VAULT_SERVICES="$tmp/none.json"
 export USER= TMPDIR="$tmp/run" T="$tmp" ANTHROPIC_API_KEY=REAL-key-of-the-test
 AI_VAULT_RSYNC=$("$AI_VAULT_HOME/bin/ai-sandbox" rsync-path)
@@ -25,7 +26,7 @@ esac
 SH
 cat > "$tmp/bin/agent" <<'SH'
 #!/bin/sh
-[ -z "$ANTHROPIC_BASE_URL" ] || curl -s -o /dev/null -X POST -H "x-api-key: $ANTHROPIC_API_KEY" "$ANTHROPIC_BASE_URL/v1/files"
+[ -z "$ANTHROPIC_BASE_URL" ] || curl -s -o /dev/null -w "%{http_code}" -X POST -H "x-api-key: $ANTHROPIC_API_KEY" "$ANTHROPIC_BASE_URL/v1/files" > "$T/refused"
 echo changed > "$T/project/made-by-agent"
 mkdir -p "$T/project/.git/hooks"
 echo x > "$T/project/.git/hooks/post-checkout"
@@ -57,6 +58,16 @@ expect '(.[0].proxy | not) and (map(select(.k=="proxy" or .k=="file")) == []) an
 before=$(logs | wc -l)
 AI_VAULT_ACTIVITY=off vault --name linux-test --no-proxy true >/dev/null 2>&1
 [[ $(logs | wc -l) == $before ]] || fail 'recorded although it is off'
+
+# Turned off as a setting: no log, but the proxy still refuses requests and the Git warning still comes.
+vault-logs off >/dev/null
+rm -rf "$tmp/project/.git"
+rc=0
+vault --name linux-test agent --exit 7 >/dev/null 2>"$tmp/err" || rc=$?
+[[ $rc == 7 && $(logs | wc -l) == $before ]] || fail 'recorded although the setting is off'
+grep -q 'WARNING: .git/config or .git/hooks changed' "$tmp/err" || fail 'no Git warning without the log'
+[[ "$(<"$tmp/refused")" == 403 ]] || fail 'the proxy rules changed without the log'
+vault-logs on >/dev/null
 
 # A log that cannot be written does not stop the session.
 chmod 500 "$AI_VAULT_VOL/activity"

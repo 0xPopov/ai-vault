@@ -6,9 +6,9 @@ source "${0:A:h:h}/shell/ai-sandbox.zsh"
 tmp=$(mktemp -d)
 tmp=${tmp:A}
 trap 'rm -rf "$tmp"' EXIT
-mkdir "$tmp/project" "$tmp/bin" "$tmp/run"
+mkdir -p "$tmp/project" "$tmp/bin" "$tmp/run" "$tmp/volume/lima"
 cd "$tmp/project"
-export AI_VAULT_VOL="$tmp" AI_VAULT_LIMA="$tmp/lima" AI_VAULT_MODE=project AI_VAULT_SERVICES="$tmp/services.json"
+export AI_VAULT_VOL="$tmp/volume" AI_VAULT_LIMA="$tmp/volume/lima" AI_VAULT_MODE=project AI_VAULT_SERVICES="$tmp/services.json"
 export USER= TMPDIR="$tmp/run" T="$tmp"  # An empty USER keeps the real Keychain out.
 export AI_VAULT_SERVICE_GITHUB=REAL ANTHROPIC_API_KEY=REAL AI_VAULT_SERVICE_MY_API=REAL
 print '{"my-api":{"url":"https://api.example.com","allow":["GET /a"]}}' > "$AI_VAULT_SERVICES"
@@ -162,4 +162,25 @@ grep -q 'delete-generic-password .*ai-sandbox:AI_VAULT_SERVICE_GITHUB' "$tmp/key
 USER=tester ai-keys list | grep -q '^my-api '
 reject_typo() { if USER=tester ai-keys set anthropc >/dev/null 2>&1; then exit 1; fi; }
 reject_typo
+# Invalid keys in services.json (globs, spaces, uppercase) are ignored by ai-keys list/set.
+print '{"my-api":{"url":"https://api.example.com","allow":["GET /a"]},"* bad":{"url":"https://api.example.com","allow":["GET /a"]}}' > "$AI_VAULT_SERVICES"
+USER=tester ai-keys list > "$tmp/list-out"
+grep -q '^my-api ' "$tmp/list-out" && ! grep -q 'bad' "$tmp/list-out" || { print -u2 'Invalid service key leaked into ai-keys list'; exit 1; }
+if print -r -- "token" | USER='bad"user' ai-keys set my-api >/dev/null 2>&1; then
+  print -u2 'Invalid USER accepted by ai-keys set'; exit 1
+fi
+# Without an account name, Keychain would match the items of every account and ai-proxy would not find the key.
+: > "$tmp/keychain"
+: > "$tmp/keychain-stdin"
+for no_user in USER= "-u USER"; do
+  for action in set rm; do
+    if print token | env ${=no_user} "$AI_VAULT_HOME/bin/ai-sandbox" keys $action my-api >/dev/null 2>"$tmp/err"; then
+      print -u2 "ai-keys $action worked without USER"; exit 1
+    fi
+    grep -q '^Nothing ' "$tmp/err" || { cat "$tmp/err" >&2; exit 1; }
+  done
+  env ${=no_user} "$AI_VAULT_HOME/bin/ai-sandbox" keys list > "$tmp/list-out"
+  grep -q '^my-api .*not set$' "$tmp/list-out"
+done
+[[ ! -s "$tmp/keychain" && ! -s "$tmp/keychain-stdin" ]] || { print -u2 'Keychain was used without USER'; exit 1; }
 print 'PASS: --github and --service pass only a session token and fail before entering the VM'

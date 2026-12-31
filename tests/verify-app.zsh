@@ -9,9 +9,9 @@ checkout="$tmp/it's \$(touch oops) \"here\""
 mkdir -p "$checkout/bin" "$checkout/ui"
 cp "$repo/bin/ai-sandbox" "$checkout/bin"
 cp "$repo/ui/icon.icns" "$checkout/ui"
-print 'import os; open(os.environ["MARK"], "w").write(os.environ["AI_VAULT_VOL"])' > "$checkout/bin/ai-vault-ui.py"
+print -r -- 'import os; open(os.environ["MARK"], "w").write("\n".join(os.environ.get(k, "") for k in ("AI_VAULT_VOL", "AI_VAULT_LIMA", "AI_VAULT_BUNDLE")))' > "$checkout/bin/ai-vault-ui.py"
 app="$tmp/apps/ai-vault.app"
-unset AI_VAULT_VOL AI_VAULT_LIMA
+unset AI_VAULT_VOL AI_VAULT_LIMA AI_VAULT_BUNDLE
 "$checkout/bin/ai-sandbox" app "$tmp/apps" >/dev/null
 plutil -lint -s "$app/Contents/Info.plist"
 [[ "$(plutil -extract LSArchitecturePriority.0 raw "$app/Contents/Info.plist")" == arm64 ]] || fail architecture
@@ -19,11 +19,12 @@ plutil -lint -s "$app/Contents/Info.plist"
 codesign --verify --strict "$app" || fail signature
 run() { (cd "$tmp" && env -i HOME="$tmp" MARK="$tmp/mark" PATH=/usr/bin:/bin "$app/Contents/MacOS/ai-vault"); }
 run
-[[ "$(<"$tmp/mark")" == /Volumes/AIVault ]] || fail 'default volume'
-AI_VAULT_VOL="$tmp/my \$vol" "$checkout/bin/ai-sandbox" app "$tmp/apps" >/dev/null  # again, over the first
+[[ "$(<"$tmp/mark")" == $'/Volumes/AIVault\n/Volumes/AIVault/lima\n'"$tmp/.ai-vault.sparsebundle" ]] || fail 'default volume'
+AI_VAULT_VOL="$tmp/my \$vol" AI_VAULT_LIMA="$tmp/custom lima" AI_VAULT_BUNDLE="$tmp/my 'vault'.sparsebundle" \
+  "$checkout/bin/ai-sandbox" app "$tmp/apps" >/dev/null  # again, over the first
 codesign --verify --strict "$app" || fail 'signature after an update'
 run
-[[ "$(<"$tmp/mark")" == "$tmp/my \$vol" ]] || fail 'other volume'
+[[ "$(<"$tmp/mark")" == "$tmp/my \$vol"$'\n'"$tmp/custom lima"$'\n'"$tmp/my 'vault'.sparsebundle" ]] || fail 'other vault paths'
 [[ -z "$(find "$tmp" -name oops)" && "$(ls -A "$tmp/apps")" == ai-vault.app ]] || fail 'something was left behind'
 # Another app with the same name stays.
 plutil -replace CFBundleIdentifier -string com.example.other "$app/Contents/Info.plist"

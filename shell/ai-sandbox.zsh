@@ -20,6 +20,14 @@ _ai_vault_rsync() {
   "$AI_VAULT_RSYNC" "$@"
 }
 
+# For output that is shown or kept: file names can come from the guest and must not control the terminal.
+_ai_vault_rsync_report() {
+  # Without multios off, zsh would send standard output to the inner pipe as well.
+  setopt localoptions pipefail nomultios
+  local -a escape=(python3 -I "$AI_VAULT_HOME/bin/ai-vault-stage.py" escape)
+  { _ai_vault_rsync "$@" 2>&1 >&3 3>&- | "${escape[@]}" >&2 3>&- } 3>&1 | "${escape[@]}"
+}
+
 # Hardware-aware VM resource defaults (override via env vars if desired)
 _ai_vault_detect_sizing() {
   local ram_gb
@@ -51,26 +59,92 @@ _iterm_set_profile() {
   fi
 }
 
-# True if $2 is $1 or lies below it. -ef also matches paths typed in another letter case.
+# These functions run in your interactive shell. "emulate -L zsh" keeps its options (such as ksh_arrays or
+# nobareglobqual) from changing what the guardrail checks.
+
+# Sets REPLY to the real path of $1. macOS shows its data volume twice: /System/Volumes/Data/Users is /Users.
+_ai_vault_real_path() {
+  emulate -L zsh
+  REPLY="${1:A}"
+  if [[ "${REPLY:l}" == /system/volumes/data || "${REPLY:l}" == /system/volumes/data/* ]]; then
+    REPLY="${REPLY[21,-1]:-/}"
+  fi
+}
+
+# True if $2 is $1 or lies below it. -ef matches existing paths across symlinks and letter case;
+# lexical comparison also catches targets that do not exist yet (such as an unmounted vault).
 _ai_vault_contains() {
-  local inner="${2:A}"
+  emulate -L zsh
+  [[ -n "${1:-}" && -n "${2:-}" ]] || return 1
+  local REPLY outer inner
+  _ai_vault_real_path "$1"; outer="$REPLY"
+  _ai_vault_real_path "$2"; inner="$REPLY"
+  local outer_low="${outer:l}" inner_low="${inner:l}"
+  [[ "$outer" == "/" ]] && return 0
+  if [[ "$inner" == "$outer" || "$inner" == "$outer"/* ||
+        "$inner_low" == "$outer_low" || "$inner_low" == "$outer_low"/* ]]; then
+    return 0
+  fi
+  [[ -e "$1" ]] || return 1
   until [[ "$inner" -ef "$1" ]]; do
     [[ "$inner" != / ]] || return 1
     inner="${inner:h}"
   done
 }
 
+# Follow $1 like the kernel does. Sets REPLY to the file it opens and reply to the real folder of every
+# symbolic link on the way, and of every folder left with "..", which could be replaced by a link: whoever
+# can write to one of these folders decides which file is opened.
+_ai_vault_follow() {
+  emulate -L zsh
+  local at="" part
+  local -a todo=("${(@s:/:)1}")
+  local -i links=0
+  [[ "$1" == /* ]] || todo=("${(@s:/:)PWD}" "$todo[@]")
+  reply=()
+  while (( ${#todo} )); do
+    part="${todo[1]}"
+    shift todo
+    case "$part" in
+      ''|.) continue ;;
+      ..) at="${at%/*}"; reply+=("${at:-/}"); continue ;;
+    esac
+    if [[ -L "$at/$part" ]]; then
+      (( links += 1 ))
+      (( links <= 40 )) || return 1
+      reply+=("${at:-/}")
+      part=$(readlink "$at/$part") || return 1
+      todo=("${(@s:/:)part}" "$todo[@]")
+      [[ "$part" != /* ]] || at=""
+    else
+      at="$at/$part"
+    fi
+  done
+  REPLY="${at:-/}"
+}
+
 # Host isolation guardrail: refuse /, ~ and everything above it, credential folders and the vault itself.
 # The third argument "live" adds the rules for a writable mount.
 _ai_vault_check_safe_dir() {
-  local dir="$1" private unsafe=0
+  emulate -L zsh
+  local dir="$1" private cloud library=0 unsafe=0
   local label="${2:-AI sandbox}"
-  if [[ "$dir" == "/" ]] || _ai_vault_contains "$dir" "$HOME" || _ai_vault_contains "$dir" "$AI_VAULT_VOL" ||
-     [[ "$dir" -ef "$HOME/Library" ]]; then
+  if _ai_vault_contains "$HOME/Library" "$dir"; then
+    library=1
+    # iCloud Drive, Dropbox, Google Drive and OneDrive keep ordinary projects below these two folders.
+    for cloud in "$HOME/Library/Mobile Documents" "$HOME/Library/CloudStorage"; do
+      if _ai_vault_contains "$cloud" "$dir" && ! _ai_vault_contains "$dir" "$cloud"; then library=0; fi
+    done
+  fi
+  if (( library )) || [[ "$dir" == "/" ]] || _ai_vault_contains "$dir" "$HOME" ||
+     _ai_vault_contains /System "$dir" ||
+     _ai_vault_contains "$dir" "$AI_VAULT_VOL" || _ai_vault_contains "$AI_VAULT_VOL" "$dir" ||
+     _ai_vault_contains "$dir" "$AI_VAULT_LIMA" || _ai_vault_contains "$AI_VAULT_LIMA" "$dir" ||
+     _ai_vault_contains "$dir" "$AI_VAULT_BUNDLE" || _ai_vault_contains "$AI_VAULT_BUNDLE" "$dir"; then
     unsafe=1
   fi
   for private in .ssh .aws .azure .gnupg .kube .docker .config/gcloud .config/gh .config/op Library/Keychains; do
-    if _ai_vault_contains "$HOME/$private" "$dir"; then unsafe=1; fi
+    if _ai_vault_contains "$HOME/$private" "$dir" || _ai_vault_contains "$dir" "$HOME/$private"; then unsafe=1; fi
   done
   if (( unsafe )); then
     print -ru2 -- "Refusing to expose ${(V)dir} into $label (host isolation guardrail). cd into a project directory first."
@@ -88,25 +162,24 @@ _ai_vault_check_safe_dir() {
       return 1
     fi
   fi
-  # A guest must never be able to create or edit the service rules, not even in a session that does not
-  # use them. -ef also matches a path typed in another letter case; (Nl+1) finds hard links.
-  local rules="${AI_VAULT_SERVICES:-$HOME/.config/ai-vault/services.json}"
-  rules="${rules:A}"
-  local -a linked=("$rules"(Nl+1))
-  local parent="${rules:h}"
-  while [[ "$parent" != / && ! "$parent" -ef "$dir" ]]; do parent="${parent:h}"; done
-  # The same goes for the protection switches: a guest must not turn them off.
-  local switches="${AI_VAULT_SETTINGS:-$HOME/.config/ai-vault/settings.json}"
-  switches="${switches:A}"
-  linked+=("$switches"(Nl+1))
-  if [[ "$parent" == / ]]; then
-    parent="${switches:h}"
-    while [[ "$parent" != / && ! "$parent" -ef "$dir" ]]; do parent="${parent:h}"; done
-  fi
-  if [[ ${#linked} -gt 0 || "$parent" != / ]]; then
-    echo "Refusing to expose the service rules to $label: $rules and $switches must be outside the project and have no hard links." >&2
-    return 1
-  fi
+  # A guest must never be able to create, edit or replace the service rules or the settings, which hold the
+  # protection switches, not even in a session that does not use them. So a symbolic link that leads to them
+  # counts too, and (Nl+1) finds hard links.
+  local file REPLY="" folder exposed
+  local -a reply=() linked=()
+  for file in "${AI_VAULT_SERVICES:-$HOME/.config/ai-vault/services.json}" "${AI_VAULT_SETTINGS:-$HOME/.config/ai-vault/settings.json}"; do
+    exposed=0
+    _ai_vault_follow "$file" || exposed=1
+    linked=("$REPLY"(Nl+1))
+    if [[ ${#linked} -gt 0 ]] || _ai_vault_contains "$dir" "$REPLY" || _ai_vault_contains "$REPLY" "$dir"; then exposed=1; fi
+    for folder in "$reply[@]"; do
+      if _ai_vault_contains "$dir" "$folder"; then exposed=1; fi
+    done
+    if (( exposed )); then
+      print -ru2 -- "Refusing to expose the service rules or settings to $label: ${(V)file} and every link to it must be outside the project and have no hard links."
+      return 1
+    fi
+  done
 }
 
 # Fingerprint the files that can make host Git run a program. A failure must never look like "no change".
@@ -138,9 +211,24 @@ _ai_vault_activity() {
 # $1 folder, $2 state before, $3 state after, $4 activity log
 _ai_vault_git_warn() {
   [[ "$2" != "$3" ]] || return 0
-  local -a before=("${(@f)2}") after=("${(@f)3}") changed
+  setopt localoptions extendedglob
+  local -a before=() after=() changed=() major=() minor=()
+  local entry plain minor_name='*[/"](.gitattributes"|.husky/*)' git_name='*[/"].git[. ]#[/"]*'
+  [[ -z "$2" ]] || before=("${(@f)2}")
+  [[ -z "$3" ]] || after=("${(@f)3}")
   changed=("${(@)after:|before}" "${(@)before:|after}")
   changed=("${(@u)changed#*  }")
+  # Only 20 names are shown: attributes and husky files must not push out changes to a .git.
+  # Names are JSON: \uXXXX is an invisible character in a .git lookalike.
+  for entry in "${(@)changed}"; do
+    plain="${${(L)entry}//\\u[0-9a-f](#c4)/}"
+    if [[ "$plain" == ${~minor_name} && "$plain" != ${~git_name} ]]; then
+      minor+=("$entry")
+    else
+      major+=("$entry")
+    fi
+  done
+  changed=("${(@)major}" "${(@)minor}")
   print -rl -- $changed | _ai_vault_activity "${4:-}" git
   echo "" >&2
   print -ru2 -- "WARNING: .git/config or .git/hooks changed inside ${(V)1} during this live-mount session!"
@@ -470,20 +558,24 @@ _ai_vault_ensure_unlocked() {
   fi
 }
 
+# Quote an ssh config path for rsync -e (which parses single and double quotes, not shell escapes).
+_ai_vault_rsync_rsh() {
+  local sq="'"
+  print -r -- "ssh -F '${1//${sq}/'\"'\"'}'"
+}
+
 # Defaults always precede optional project-specific rsync exclusion rules.
 _ai_vault_transfer_filters() {
   reply=(--exclude-from="$AI_VAULT_HOME/config/copy-excludes")
   [[ ! -L "$1/.vaultignore" ]] || { echo "Refusing symlink .vaultignore." >&2; return 1; }
   if [[ -f "$1/.vaultignore" ]]; then
-    python3 -I - "$1/.vaultignore" <<'PYIGNORE' || return 1
-from pathlib import Path
-import sys
-for line in Path(sys.argv[1]).read_text().splitlines():
-    line = line.strip()
-    if line == '!' or line.startswith(('+ ', '- ')):
-        sys.exit('.vaultignore accepts exclusion patterns only; filter-control syntax is forbidden')
-PYIGNORE
+    local folded pattern
+    folded=$(python3 -I "$AI_VAULT_HOME/bin/ai-vault-stage.py" ignore-patterns "$1/.vaultignore") || return 1
+    # The file as written, plus versions that match in any letter case like the default rules.
     reply+=(--filter="merge,- $1/.vaultignore")
+    for pattern in "${(@0)${folded%$'\0'}}"; do
+      [[ -z "$pattern" ]] || reply+=(--filter="- $pattern")
+    done
   fi
 }
 
@@ -496,7 +588,7 @@ vault-copy-excludes() {
   _ai_vault_transfer_filters "$source_dir" || return 1
   empty=$(mktemp -d) || return 1
   {
-    report=$(_ai_vault_rsync -nr --debug=FILTER2 "${reply[@]}" "$source_dir/" "$empty/") || return 1
+    report=$(_ai_vault_rsync_report -nr --debug=FILTER2 "${reply[@]}" "$source_dir/" "$empty/") || return 1
     if [[ "${1:-}" == --count ]]; then
       print -r -- "$report" | awk '/hiding (file|directory)/ {n++} END {printf "Excluded entries: %d (directories count once). Inspect with vault-copy-excludes.\n", n}'
     else
@@ -510,7 +602,7 @@ vault-copy-excludes() {
 # Compare contents/modes/links, ignoring timestamp-only bookkeeping changes.
 _ai_vault_content_delta() {
   setopt localoptions pipefail
-  _ai_vault_rsync -rlpcni --info=nonreg0 --out-format="%i %n%L" "$@" | awk '
+  _ai_vault_rsync_report -rlpcni --info=nonreg0 --out-format="%i %n%L" "$@" | awk '
     /^cannot delete non-empty directory:/ { next }
     /^\*deleting .*\/$/ { next }
     substr($0,1,1) != "." || substr($0,3,2) != ".." || substr($0,6,6) !~ /^\.*$/ { print }
@@ -589,7 +681,7 @@ _ai_vault_copy_workspace() {
       ${2:-} mkdir "$1"
       if [ -n "$2" ]; then "$2" chown "$(id -u):$(id -g)" "$1"; fi' _ "$workspace" "$elevate" || return 1
     _ai_vault_rsync -az --safe-links "${copy_filters[@]}" \
-      -e "ssh -F \"$state/ssh.config\"" \
+      -e "$(_ai_vault_rsync_rsh "$state/ssh.config")" \
       "$source_dir/" "lima-${vm}:$workspace/" || return 1
     _ai_vault_check_host_base "$source_dir" "$baseline_pending" || return 1
     python3 -I - "$baseline_pending" "$state/.copy-baseline" <<'PYBASE' || return 1
@@ -616,6 +708,8 @@ PYCLEAN
   }
 }
 
+typeset -g _AI_VAULT_LAST_VM=""  # the VM that the last vault call used; empty when it stopped before that
+
 # ============================================================
 # 1. ENCRYPTED PERSISTENT VAULT VMs (Per-Project Lima + Rosetta)
 # ============================================================
@@ -634,6 +728,7 @@ vault() {
   local copy_mode=0 rebind=0 use_proxy=1 refresh_copy=0
   local mode="$AI_VAULT_MODE"
   local custom_name="" os=linux base=vault-base pull_os=""
+  _AI_VAULT_LAST_VM=""
 
   while (( $# > 0 )); do
     case "$1" in
@@ -799,7 +894,11 @@ EOF
       echo "Network isolation is on, but '$vm_name' was started without it. Run: vault-stop $vm_name, then try again." >&2
       return 1
     fi
-  else
+  fi
+
+  # Not earlier: a running VM that was refused above belongs to another session.
+  _AI_VAULT_LAST_VM="$vm_name"
+  if [[ "$vm_status" != "Running" ]]; then
     if (( copy_mode )); then
       LIMA_HOME="$AI_VAULT_LIMA" limactl edit "$vm_name" --mount-none --start=false >/dev/null || return 1
     else
@@ -839,6 +938,7 @@ EOF
   local proxy_pid="" tunnel_pid="" ready_file="" proxy_port="" providers_csv="" gate_pid="" gate_dir=""
   local -a guest_env_args=() gate_env=() forwards=() reply=()
   if (( use_proxy )); then
+    setopt local_options no_xtrace
     local cap_token
     cap_token="ai_cap_$(openssl rand -hex 24)"
     # A private folder: nobody else can create the file first and point the session at another port.
@@ -1044,7 +1144,7 @@ vault-pull() {
   local -a reply copy_filters
   _ai_vault_transfer_filters "$target_dir" || return 1
   copy_filters=(--no-specials --no-devices --safe-links --exclude='.git'
-    --exclude='.[gG][iI][tT]' --exclude='/.vaultignore' "${reply[@]}")
+    --exclude='.[gG][iI][tT]' --exclude='/.[vV][aA][uU][lL][tT][iI][gG][nN][oO][rR][eE]' "${reply[@]}")
   _ai_vault_check_safe_dir "$target_dir" "vault-pull" || return 1
   if (( apply )); then
     [[ -n "$dest_dir" ]] || { echo "--apply requires the reviewed staging directory." >&2; return 1; }
@@ -1053,7 +1153,9 @@ vault-pull() {
     local -a delete_args=()
     (( ! delete_files )) || delete_args=(--delete)
     if _ai_vault_check_host_base "$target_dir" "$copy_state/.copy-baseline"; then
-      _ai_vault_rsync -ac "${delete_args[@]}" "${copy_filters[@]}" \
+      python3 -I "$AI_VAULT_HOME/bin/ai-vault-stage.py" check-copy "${AI_VAULT_RSYNC:-$("$AI_VAULT_HOME/bin/ai-sandbox" rsync-path)}" \
+        -ac "${copy_filters[@]}" "${dest_dir:A}/files/" "$target_dir/" || return 1
+      _ai_vault_rsync_report -ac "${delete_args[@]}" "${copy_filters[@]}" \
         "${dest_dir:A}/files/" "$target_dir/" || return 1
     else
       local pending
@@ -1063,7 +1165,7 @@ vault-pull() {
       echo "Host already contains this reviewed stage; recovering the baseline update."
     fi
     # Advance from the reviewed snapshot, not a possibly concurrently edited host.
-    _ai_vault_rsync -rlpc --prune-empty-dirs "${delete_args[@]}" "${copy_filters[@]}" \
+    _ai_vault_rsync_report -rlpc --prune-empty-dirs "${delete_args[@]}" "${copy_filters[@]}" \
       "${dest_dir:A}/files/" "$copy_state/.copy-baseline/" || return 1
     _ai_vault_check_host_base "$target_dir" "$copy_state/.copy-baseline" || {
       echo "Baseline still differs. Retry this stage with the SAME flags as the first apply; generation unchanged." >&2
@@ -1100,10 +1202,10 @@ vault-pull() {
     pull_dir=$(mktemp -d "$target_dir/.vault-pull-XXXXXXXX") || return 1
   fi
   mkdir "$pull_dir/files" || return 1
-  _ai_vault_rsync -az "${copy_filters[@]}" \
-    -e "ssh -F \"$ssh_cfg\"" \
+  _ai_vault_rsync_report -az --info=nonreg0 "${copy_filters[@]}" \
+    -e "$(_ai_vault_rsync_rsh "$ssh_cfg")" \
     "lima-${vm_name}:$workspace/" "$pull_dir/files/" || return 1
-  _ai_vault_rsync -anic --delete "${copy_filters[@]}" \
+  _ai_vault_rsync_report -anic --delete "${copy_filters[@]}" \
     "$pull_dir/files/" "$target_dir/" > "$pull_dir/preview.txt" || return 1
   _ai_vault_check_host_base "$target_dir" "$AI_VAULT_LIMA/$vm_name/.copy-baseline" || {
     echo "Unsealed snapshot retained for manual merge: $pull_dir/files. No receipt created; automatic apply refused." >&2
@@ -1236,15 +1338,66 @@ vault-lock() {
   fi
 }
 
-# Single-session convenience: unlock -> run -> lock when no other VMs remain
+# True when these vault arguments only show its help. Keep in step with the option parser of vault:
+# everything after the first word that is not an option belongs to the guest command.
+_ai_vault_wants_help() {
+  while (( $# > 0 )); do
+    case "$1" in
+      -h|--help) return 0 ;;
+      --copy|--refresh-copy|--shared|--project|--rebind|--no-proxy) shift ;;
+      --os)   [[ ${2:-} == linux || ${2:-} == macos ]] || return 1; shift 2 ;;
+      --name) [[ -n "${2:-}" ]] || return 1; shift 2 ;;
+      --github|--service) [[ -n "${2:-}" && "$2" != -* ]] || return 1; shift 2 ;;
+      *) return 1 ;;
+    esac
+  done
+  return 1
+}
+
+# Single-session convenience: unlock -> run -> lock when no other VMs are running
 vault-once() {
-  vault "$@"
-  vault-lock
+  if _ai_vault_wants_help "$@"; then
+    vault "$@"
+    return $?
+  fi
+  local rc=0 lock_rc=0
+  _AI_VAULT_LAST_VM=""
+  vault "$@" || rc=$?
+  [[ -d "$AI_VAULT_VOL" ]] || return $rc
+
+  # vault-lock stops every VM, so first make sure that only the VM of this session is running.
+  local name names st unknown=0
+  local -a others=()
+  if names=$(LIMA_HOME="$AI_VAULT_LIMA" limactl list -q); then
+    for name in ${(f)names}; do
+      [[ "$name" != "$_AI_VAULT_LAST_VM" ]] || continue
+      if ! st=$(LIMA_HOME="$AI_VAULT_LIMA" limactl list -f '{{.Status}}' "$name"); then
+        unknown=1
+      elif [[ "$st" == Running ]]; then
+        others+=("$name")
+      fi
+    done
+  else
+    unknown=1
+  fi
+  if (( ${#others} )); then
+    echo "Leaving AI Vault unlocked: other VMs are running (${others[*]})." >&2
+    return $rc
+  fi
+  if (( unknown )); then
+    echo "Leaving AI Vault unlocked: cannot determine which VMs are running. Run vault-lock to stop them all and lock." >&2
+    lock_rc=1
+  else
+    vault-lock || lock_rc=$?
+  fi
+  (( rc == 0 )) || return $rc
+  return $lock_rc
 }
 
 # Initialize golden vault-base VM or upgrade OpenCode v2 across base + ai-ephemeral
 vault-init-base() { "$AI_VAULT_HOME/bin/ai-sandbox" init-base "$@"; }
 vault-upgrade()   { "$AI_VAULT_HOME/bin/ai-sandbox" upgrade "$@"; }
+vault-logs()      { "$AI_VAULT_HOME/bin/ai-sandbox" logs "$@"; }
 ai-keys()         { "$AI_VAULT_HOME/bin/ai-sandbox" keys "$@"; }
 
 # ============================================================
@@ -1285,7 +1438,7 @@ EOF
   done
 
   local target_dir="${PWD:A}"
-  local stage_dir="" git_fp_before="" isolate guard REPLY
+  local stage_dir="" git_fp_before="" stage_tool="$AI_VAULT_HOME/bin/ai-vault-stage.py" isolate guard REPLY
   local container_name="ai-tmp-$$-$RANDOM" watched=none
   local -a net_args=()
   _ai_vault_protection network_isolation || return 1
@@ -1313,7 +1466,19 @@ EOF
     _ai_vault_transfer_filters "$target_dir" || return 1
     copy_filters=("${reply[@]}")
     stage_dir="$(mktemp -d "${TMPDIR:-/tmp}/ai-tmp-copy.XXXXXX")" || return 1
-    _ai_vault_rsync -a "${copy_filters[@]}" "$target_dir/" "$stage_dir/" || { rm -rf "$stage_dir"; return 1; }
+    [[ -n "${AI_VAULT_RSYNC:-}" ]] || AI_VAULT_RSYNC=$("$AI_VAULT_HOME/bin/ai-sandbox" rsync-path) || return 1
+    local -a copy_args=(-a --info=nonreg0 --safe-links --no-specials --no-devices "${copy_filters[@]}" "$target_dir/" "$stage_dir/")
+    # Host links and special files that stay behind are not deletions, and the guest cannot replace them.
+    local skipped=""
+    local -a skipped_paths=()
+    skipped=$(python3 -I "$stage_tool" skipped "$AI_VAULT_RSYNC" "${copy_args[@]}") &&
+      _ai_vault_rsync "${copy_args[@]}" || { rm -rf "$stage_dir"; return 1; }
+    [[ -z "$skipped" ]] || skipped_paths=("${(@0)${skipped%$'\0'}}")
+    if (( ${#skipped_paths} )); then
+      print -ru2 -- "Not copied, and left alone on return: ${#skipped_paths} special files or links that leave the project (at most 20 shown):"
+      print -rl -- "${(@q+)skipped_paths[1,20]}" | python3 -I "$stage_tool" escape >&2
+      copy_filters+=("${(@)skipped_paths/#/--filter=- }")
+    fi
     mount_args=(-v "$stage_dir:/workspace" -w /workspace)
   fi
 
@@ -1348,6 +1513,7 @@ EOF
     fi
   fi
   if (( use_proxy )); then
+    setopt local_options no_xtrace
     cap_token="ai_cap_$(openssl rand -hex 24)"
     ready_file="$(mktemp -d "${TMPDIR:-/tmp}/ai-proxy-tmp.XXXXXX")/ready" || return 1
 
@@ -1429,7 +1595,7 @@ EOF
       # Names and links in the copy come from the guest. rsync escapes control characters and does not
       # follow links; `diff` does neither, so a file name could send commands to the terminal.
       local -a git_filters=(--safe-links --no-specials --no-devices --exclude='.git' --exclude='.[gG][iI][tT]')
-      local -a return_args=(-ac "${git_filters[@]}" --exclude='/.vaultignore' "${copy_filters[@]}" "$stage_dir/" "$target_dir/")
+      local -a return_args=(-ac --info=nonreg0 "${git_filters[@]}" --exclude='/.[vV][aA][uU][lL][tT][iI][gG][nN][oO][rR][eE]' "${copy_filters[@]}" "$stage_dir/" "$target_dir/")
       if ! delta="$(_ai_vault_content_delta --delete "${return_args[@]:1}")" ||
          ! extra="$(_ai_vault_content_delta "${git_filters[@]}" "$stage_dir/" "$target_dir/")"; then
         (( run_status )) || run_status=1
@@ -1437,13 +1603,13 @@ EOF
       elif [[ -z "$delta$extra" ]]; then
         rm -rf "$stage_dir"
       elif (( apply_copy )); then
-        if _ai_vault_rsync "${return_args[@]}" &&
+        if python3 -I "$stage_tool" apply-copy "$AI_VAULT_RSYNC" "${return_args[@]}" &&
            extra="$(_ai_vault_content_delta "${git_filters[@]}" "$stage_dir/" "$target_dir/")"; then
           echo "Applied non-.git changes from ephemeral copy into $target_dir."
           if [[ -z "$extra" ]]; then
             rm -rf "$stage_dir"
           else
-            echo "Files on the exclusion list were not applied:"
+            echo "Excluded files were not applied:"
             print -r -- "$extra"
             echo "Staged copy kept at: $stage_dir"
           fi
@@ -1456,10 +1622,16 @@ EOF
         echo "=== Ephemeral copy diff (host vs isolated copy) ==="
         [[ -z "$delta" ]] || print -r -- "$delta"
         [[ "$delta" != *'*deleting'* ]] || echo "Deletion lines are for information only: applying keeps host files."
-        [[ -n "$delta" ]] || { echo "Only files on the exclusion list changed. They are never applied:"; print -r -- "$extra"; }
+        [[ -n "$delta" ]] || { echo "Only excluded files changed. They are never applied:"; print -r -- "$extra"; }
         echo ""
         echo "Staged copy kept at: $stage_dir"
-        print -r -- "To apply non-.git changes: ${(q)AI_VAULT_RSYNC} ${(q)return_args[@]}"
+        # The printed command repeats the check, in case the stage is edited before it runs.
+        if python3 -I "$stage_tool" check-copy "$AI_VAULT_RSYNC" "${return_args[@]}"; then
+          print -r -- "To apply non-.git changes: $(python3 -I "$stage_tool" quote python3 -I "$stage_tool" apply-copy "$AI_VAULT_RSYNC" "${return_args[@]}")"
+        else
+          (( run_status )) || run_status=1
+          print -ru2 -- "This copy is not safe to apply. Review it by hand."
+        fi
       fi
     fi
     print -r -- "$delta"$'\n'"$extra" | _ai_vault_activity "$activity" end --status "$run_status" --itemized
