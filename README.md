@@ -143,7 +143,7 @@ Need a quick, disposable sandbox that vanishes as soon as you quit?
 | `ai-tmp --copy --apply` | Same, and automatically copy safe changes back to your Mac on exit |
 | `ai-tmp shell` | Drop into `bash` instead of OpenCode |
 
-When returning files from `ai-tmp --copy`, devices, special files (FIFOs/sockets), and `.git` entries (any letter case) are always skipped. If `--apply` hits an error, your edited copy is kept and its path is printed so nothing is lost. Files on the exclusion list (`config/copy-excludes` and `.vaultignore`) are never applied; if the agent created some, the copy is kept too.
+When returning files from `ai-tmp --copy`, devices, special files (FIFOs/sockets), and `.git` entries (any letter case) are always skipped. Links on your Mac that point outside the project, and special files, are not copied in; `ai-tmp` lists them and leaves them alone on return. Before anything is applied, by `--apply` or by the printed command, the copy is checked for disguised `.git` names and for names that would replace an excluded file on your Mac. If `--apply` hits an error, your edited copy is kept and its path is printed so nothing is lost. Files on the exclusion list (`config/copy-excludes` and `.vaultignore`) are never applied; if the agent created some, the copy is kept too.
 
 ---
 
@@ -209,7 +209,7 @@ vault-pull --apply --delete <dir>   # Same, plus apply deletions listed in the p
 - **Review before applying (works offline):** `vault-pull` saves a frozen snapshot (`files/` + `receipt.json`) and checks that your Mac folder hasn't changed since the copy or last apply. `vault-pull --apply <stage-dir>` verifies the snapshot wasn't altered after preview, applies it without touching the VM, and updates the host baseline.
 - **Automatic exclusions:** Common secrets and build folders (`.env*`, `.ssh/`, `.aws/`, `.kube/`, `.gnupg/`, `*.tfstate`, `.git/config`, `.git/hooks/`, `*.p8`, `*.p12`, `node_modules/`, `/build/`, `/dist/`, `/DerivedData/`, `.DS_Store`, `xcuserdata/`, etc.) are skipped automatically via `config/copy-excludes`.
   - Run `vault-copy-excludes` to see exactly what will be skipped.
-  - Add project-specific exclusion patterns in a `.vaultignore` file (plain patterns only—no symlinks or rsync filter directives like `!`, `+ `, or `- `). `.vaultignore` and `.git` are never pulled back from the VM.
+  - Add project-specific exclusion patterns in a `.vaultignore` file (plain patterns only—no symlinks or rsync filter directives like `!`, `+ `, or `- `). Letters match in any case, as macOS file systems do. `.vaultignore` and `.git` are never pulled back from the VM.
   - These are filename rules, not secret scanners—always check your repo before copying.
 
 ---
