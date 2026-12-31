@@ -189,7 +189,7 @@ vault bash -c 'git config user.name t; exit 0' >/dev/null 2>&1  # warms up; may 
 rm -f beat survived
 vault bash -c "sleep 3; date +%s > planted; echo x > .git/hooks/post-merge; $timeout_loop" >"$project/out" 2>&1
 if [[ -f planted && ! -f survived && "$(vm_status)" == Stopped ]] && grep -q 'LIVE-MOUNT GUARD' out; then
-  last="$(cat beat 2>/dev/null)"; planted="$(cat planted)"
+  last="$(cat beat 2>/dev/null)"; planted="$(cat planted)"  # beat is empty if the VM ended while it was written
   pass "limactl stop --force ends the session; the VM wrote its last file $(( ${last:-$planted} - planted )) s after the hook"
 else fail "the planted hook did not stop the VM (status $(vm_status))"; cat out; fi
 rm -f .git/hooks/post-merge
@@ -211,7 +211,8 @@ else
   rm -f planted beat survived
   ai-tmp . shell -c "sleep 3; date +%s > planted; echo x > .git/hooks/post-merge; $timeout_loop" >out 2>&1
   if [[ -f planted && ! -f survived ]] && grep -q 'LIVE-MOUNT GUARD' out; then
-    pass "container kill ends the session $(( $(cat beat 2>/dev/null || cat planted) - $(cat planted) )) s after the hook"
+    last="$(cat beat 2>/dev/null)"; planted="$(cat planted)"
+    pass "container kill ends the session $(( ${last:-$planted} - planted )) s after the hook"
   else fail "the planted hook did not stop the container"; cat out; fi
 fi
 

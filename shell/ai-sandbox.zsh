@@ -365,6 +365,20 @@ _ai_vault_gate_start() {
   for name in NO_PROXY no_proxy; do reply+=("$name=localhost,127.0.0.1,::1,$address"); done
 }
 
+# $1 VM, $2 private folder of its guard. A normal stop waits minutes for an answer if the guard force-stops the VM
+# at the same time, so it ends when the guard takes over. A subshell, so that your shell shows no job messages.
+_ai_vault_stop_with_guard() (
+  LIMA_HOME="$AI_VAULT_LIMA" limactl stop "$1" >/dev/null 2>&1 &
+  while kill -0 $! 2>/dev/null; do
+    if [[ -s "$2/report" ]]; then
+      kill $! 2>/dev/null || true
+      exit 0
+    fi
+    sleep 0.2
+  done
+  wait $!
+)
+
 # $1 process, $2 private folder. Says what happened if the guard ended the session or stopped working.
 _ai_vault_guard_end() {
   if [[ ! -s "$2/report" ]]; then
@@ -1084,7 +1098,7 @@ EOF
       _ai_vault_protection live_mount_guard 2>/dev/null || REPLY=1  # the switch can have changed
       if (( REPLY )) && [[ ! -s "$guard_dir/report" ]] && ! _ai_vault_other_sessions "$vm_name"; then
         echo "Stopping '$vm_name' (live-mount guard)..." >&2
-        LIMA_HOME="$AI_VAULT_LIMA" limactl stop "$vm_name" >/dev/null 2>&1 ||
+        _ai_vault_stop_with_guard "$vm_name" "$guard_dir" ||
           echo "WARNING: '$vm_name' did not stop. Run: vault-stop $vm_name" >&2
       fi
       _ai_vault_guard_end "$guard_pid" "$guard_dir"

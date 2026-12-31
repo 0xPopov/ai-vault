@@ -31,6 +31,7 @@ case "$1 $2" in
   'list --json') jq -nc --arg dir "$T/project" --arg state "$(cat "$T/state")" --argjson networks "${NETWORKS:-[]}" --argjson port "$(cat "$T/ssh-port" 2>/dev/null || echo 0)" '.config.ssh.localPort=$port | .name="test-vm" | .status=$state | .config.os="Linux" | .config.vmType="vz" |
       .config.networkOpts.hostLoopback=false | .config.networks=$networks | .config.mounts=[{location:$dir}]' ;;
   start*) [ -z "${LOOK:-}" ] || { echo Running > "$T/state"; python3 "$T/look" > "$T/booting"; }; echo Running > "$T/state"; echo "${HOST_PID}" > "$AI_VAULT_LIMA/test-vm/ha.pid" ;;
+  'stop test-vm') [ -z "${STOP_HANGS:-}" ] || exec sleep 60; echo Stopped > "$T/state"; touch "$T/killed" ;;
   stop*) echo Stopped > "$T/state"; touch "$T/killed" ;;
   shell*) while [ "$1" != test-vm ]; do shift; done; shift; "$@" ;;
 esac
@@ -166,7 +167,10 @@ mkdir -p "$AI_VAULT_LIMA/test-vm/ai-vault-sessions"; touch "$AI_VAULT_LIMA/test-
 run true || fail 'shared VM'
 ! grep -q '^stop' "$T/calls" || fail 'stopped a VM that another session uses'
 rm "$AI_VAULT_LIMA/test-vm/ai-vault-sessions/$HOST_PID"
-print 'PASS: a planted hook stops the VM during the session, the last session stops it too'
+reset; SECONDS=0
+STOP_HANGS=1 run touch .git/hooks/post-merge || true  # the guard sees it while the ended session stops the VM
+grep -q 'LIVE-MOUNT GUARD' "$T/out" && ! grep -q 'did not stop' "$T/out" && (( SECONDS < 20 )) || fail "two stops at once, $SECONDS s"
+print 'PASS: a planted hook stops the VM during the session, the last session stops it too, also at the same moment'
 
 reset
 ai-tmp . --no-proxy shell -c "$plant" > "$T/out" 2>&1 || fail 'the container was not killed'
