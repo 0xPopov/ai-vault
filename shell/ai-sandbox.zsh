@@ -207,9 +207,24 @@ _ai_vault_activity() {
 # $1 folder, $2 state before, $3 state after, $4 activity log
 _ai_vault_git_warn() {
   [[ "$2" != "$3" ]] || return 0
-  local -a before=("${(@f)2}") after=("${(@f)3}") changed
+  setopt localoptions extendedglob
+  local -a before=() after=() changed=() major=() minor=()
+  local entry plain minor_name='*[/"](.gitattributes"|.husky/*)' git_name='*[/"].git[. ]#[/"]*'
+  [[ -z "$2" ]] || before=("${(@f)2}")
+  [[ -z "$3" ]] || after=("${(@f)3}")
   changed=("${(@)after:|before}" "${(@)before:|after}")
   changed=("${(@u)changed#*  }")
+  # Only 20 names are shown: attributes and husky files must not push out changes to a .git.
+  # Names are JSON: \uXXXX is an invisible character in a .git lookalike.
+  for entry in "${(@)changed}"; do
+    plain="${${(L)entry}//\\u[0-9a-f](#c4)/}"
+    if [[ "$plain" == ${~minor_name} && "$plain" != ${~git_name} ]]; then
+      minor+=("$entry")
+    else
+      major+=("$entry")
+    fi
+  done
+  changed=("${(@)major}" "${(@)minor}")
   print -rl -- $changed | _ai_vault_activity "${4:-}" git
   echo "" >&2
   print -ru2 -- "WARNING: .git/config or .git/hooks changed inside ${(V)1} during this live-mount session!"
