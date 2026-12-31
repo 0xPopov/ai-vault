@@ -4,9 +4,9 @@ source "${0:A:h:h}/shell/ai-sandbox.zsh"
 tmp=$(mktemp -d)
 tmp=${tmp:A}
 trap 'rm -rf "$tmp"' EXIT
-export AI_VAULT_VOL="$tmp" AI_VAULT_LIMA="$tmp/lima" AI_VAULT_MODE=project
+export AI_VAULT_VOL="$tmp/volume" AI_VAULT_LIMA="$tmp/volume/lima" AI_VAULT_MODE=project
 export LAB="$tmp" GUEST_HOME="/Users/Test User" GUEST_OS=Darwin
-mkdir "$tmp/project" "$tmp/lima" "$tmp/guest"
+mkdir -p "$tmp/project" "$tmp/volume/lima" "$tmp/guest"
 cd "$tmp/project"
 print original > file
 _iterm_set_profile() { :; }

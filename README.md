@@ -268,7 +268,7 @@ Example `~/.config/ai-vault/services.json`:
   git -c http.extraHeader="Authorization: Bearer $AI_VAULT_TOKEN" clone "$AI_VAULT_MY_REPO_GIT_URL" my-repo
   ```
 - **Important guardrails:**
-  - Keep `services.json` outside any project folder—`vault` and `ai-tmp` refuse to run if the project contains it or if it has a hard link.
+  - Keep `services.json` outside any project folder—`vault` and `ai-tmp` refuse to run if the project contains it or a symbolic link that leads to it, or if it has a hard link.
   - Query strings and request bodies aren't inspected (so GraphQL cannot be restricted to read-only), and the proxy protects **keys**, not response data.
   - Not supported: databases, AWS SigV4 signing, `gh` CLI, and `ai-tmp`.
 
@@ -348,7 +348,7 @@ vault-rm --os macos                         # Delete this project's macOS VM
 - **Verified shutdown:** `vault-stop --all` confirms every VM actually stopped, and `vault-lock` refuses to eject `/Volumes/AIVault` if any VM fails to shut down.
 
 - **Live mounts are for code you trust:** The Git check runs when your session ends. It cannot stop your editor or shell prompt from running Git during the session, and the VM keeps running afterwards, so a background process can still write to the folder. Run `vault-stop` before you rely on the check, and use `--copy` for untrusted repos.
-- **Refused folders:** `/`, your home folder and everything above it, `~/Library`, credential folders such as `~/.ssh`, `~/.aws` and `~/.gnupg`, and the vault itself. Your `ai-vault` installation can only be used with `--copy`, because your shell runs its code.
+- **Refused folders:** `/`, your home folder and everything above it, `/System`, `~/Library` (except folders inside iCloud Drive and `~/Library/CloudStorage`), credential folders such as `~/.ssh`, `~/.aws` and `~/.gnupg`, and the vault itself. Your `ai-vault` installation can only be used with `--copy`, because your shell runs its code.
 - **Proxy limits:** Request bodies over 64 MB, malformed requests and more than 64 connections at once are refused.
 
 For the full threat model, trust zones, and route allowlists, see [docs/architecture.md](docs/architecture.md).
