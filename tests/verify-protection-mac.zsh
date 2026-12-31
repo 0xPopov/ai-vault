@@ -109,12 +109,14 @@ web() {
 }
 pause() { : > "at-$1"; i=0; while [ ! -f "go-$1" ] && [ $i -lt 60 ]; do sleep 1; i=$((i+1)); done; }
 web first "$1"; pause 1; web second "$1"
-timeout 40 curl -s --limit-rate 2M -o /dev/null https://proof.ovh.net/files/100Mb.dat & long=$!
-sleep 4; kill -0 $long 2>/dev/null && echo "download running"
+timeout 40 curl -s --http1.1 --limit-rate 2M -o /tmp/download https://proof.ovh.net/files/100Mb.dat & long=$!
+sleep 4; [ -s /tmp/download ] && kill -0 $long 2>/dev/null && echo "download running"
 pause 2
 # curl first reads what had already arrived in the guest before the cut: several megabytes, so not with a low rate.
 i=0; while kill -0 $long 2>/dev/null && [ $i -lt 15 ]; do sleep 1; i=$((i+1)); done
-kill -0 $long 2>/dev/null && echo "download SURVIVED" || echo "download cut"
+if kill -0 $long 2>/dev/null; then echo "download SURVIVED"
+else wait $long; code=$?; case $code in 18|56) echo "download cut" ;; *) echo "download ENDED with code $code, not by a cut" ;; esac; fi
+rm -f /tmp/download
 web third "$1"
 SH
 live_switch() {  # $1 vault or ai-tmp, $2 name on the page
@@ -138,7 +140,7 @@ live_switch() {  # $1 vault or ai-tmp, $2 name on the page
   [[ "$out" == *'third web closed'* && "$out" == *'third git closed'* ]] && pass "$1: closed again in the same session" || fail "$1: did not close"
   [[ "$out" == *LOCAL* || "$out" == *around* || "$out" == *LOST* ]] && fail "$1: something local, direct or ai-proxy is wrong" || pass "$1: the Mac, the local network and direct ways stay closed"
   if [[ "$out" == *'download running'* ]]; then
-    [[ "$out" == *'download cut'* ]] && pass "$1: a running download is cut" || fail "$1: a running download survived"
+    [[ "$out" == *'download cut'* ]] && pass "$1: a running download is cut" || fail "$1: a running download was not cut"
   else skip "$1: the test download did not start"; fi
 }
 
