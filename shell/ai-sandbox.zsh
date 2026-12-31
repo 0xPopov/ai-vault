@@ -388,6 +388,12 @@ _ai_vault_ensure_unlocked() {
   fi
 }
 
+# Quote an ssh config path for rsync -e (which parses single and double quotes, not shell escapes).
+_ai_vault_rsync_rsh() {
+  local sq="'"
+  print -r -- "ssh -F '${1//${sq}/'\"'\"'}'"
+}
+
 # Defaults always precede optional project-specific rsync exclusion rules.
 _ai_vault_transfer_filters() {
   reply=(--exclude-from="$AI_VAULT_HOME/config/copy-excludes")
@@ -505,7 +511,7 @@ _ai_vault_copy_workspace() {
       ${2:-} mkdir "$1"
       if [ -n "$2" ]; then "$2" chown "$(id -u):$(id -g)" "$1"; fi' _ "$workspace" "$elevate" || return 1
     _ai_vault_rsync -az --safe-links "${copy_filters[@]}" \
-      -e "ssh -F \"$state/ssh.config\"" \
+      -e "$(_ai_vault_rsync_rsh "$state/ssh.config")" \
       "$source_dir/" "lima-${vm}:$workspace/" || return 1
     _ai_vault_check_host_base "$source_dir" "$baseline_pending" || return 1
     python3 -I - "$baseline_pending" "$state/.copy-baseline" <<'PYBASE' || return 1
@@ -532,6 +538,8 @@ PYCLEAN
   }
 }
 
+typeset -g _AI_VAULT_LAST_VM=""  # the VM that the last vault call used; empty when it stopped before that
+
 # ============================================================
 # 1. ENCRYPTED PERSISTENT VAULT VMs (Per-Project Lima + Rosetta)
 # ============================================================
@@ -550,6 +558,7 @@ vault() {
   local copy_mode=0 rebind=0 use_proxy=1 refresh_copy=0
   local mode="$AI_VAULT_MODE"
   local custom_name="" os=linux base=vault-base pull_os=""
+  _AI_VAULT_LAST_VM=""
 
   while (( $# > 0 )); do
     case "$1" in
@@ -700,6 +709,8 @@ EOF
     fi
   fi
 
+  # Not earlier: a running VM that was refused above belongs to another session.
+  _AI_VAULT_LAST_VM="$vm_name"
   if [[ "$vm_status" != "Running" ]]; then
     if (( copy_mode )); then
       LIMA_HOME="$AI_VAULT_LIMA" limactl edit "$vm_name" --mount-none --start=false >/dev/null || return 1
@@ -731,6 +742,7 @@ EOF
   local proxy_pid="" tunnel_pid="" ready_file=""
   local -a guest_env_args=()
   if (( use_proxy )); then
+    setopt local_options no_xtrace
     local cap_token
     cap_token="ai_cap_$(openssl rand -hex 24)"
     # A private folder: nobody else can create the file first and point the session at another port.
@@ -938,7 +950,7 @@ vault-pull() {
   fi
   mkdir "$pull_dir/files" || return 1
   _ai_vault_rsync_report -az --info=nonreg0 "${copy_filters[@]}" \
-    -e "ssh -F \"$ssh_cfg\"" \
+    -e "$(_ai_vault_rsync_rsh "$ssh_cfg")" \
     "lima-${vm_name}:$workspace/" "$pull_dir/files/" || return 1
   _ai_vault_rsync_report -anic --delete "${copy_filters[@]}" \
     "$pull_dir/files/" "$target_dir/" > "$pull_dir/preview.txt" || return 1
@@ -1073,10 +1085,60 @@ vault-lock() {
   fi
 }
 
-# Single-session convenience: unlock -> run -> lock when no other VMs remain
+# True when these vault arguments only show its help. Keep in step with the option parser of vault:
+# everything after the first word that is not an option belongs to the guest command.
+_ai_vault_wants_help() {
+  while (( $# > 0 )); do
+    case "$1" in
+      -h|--help) return 0 ;;
+      --copy|--refresh-copy|--shared|--project|--rebind|--no-proxy) shift ;;
+      --os)   [[ ${2:-} == linux || ${2:-} == macos ]] || return 1; shift 2 ;;
+      --name) [[ -n "${2:-}" ]] || return 1; shift 2 ;;
+      --github|--service) [[ -n "${2:-}" && "$2" != -* ]] || return 1; shift 2 ;;
+      *) return 1 ;;
+    esac
+  done
+  return 1
+}
+
+# Single-session convenience: unlock -> run -> lock when no other VMs are running
 vault-once() {
-  vault "$@"
-  vault-lock
+  if _ai_vault_wants_help "$@"; then
+    vault "$@"
+    return $?
+  fi
+  local rc=0 lock_rc=0
+  _AI_VAULT_LAST_VM=""
+  vault "$@" || rc=$?
+  [[ -d "$AI_VAULT_VOL" ]] || return $rc
+
+  # vault-lock stops every VM, so first make sure that only the VM of this session is running.
+  local name names st unknown=0
+  local -a others=()
+  if names=$(LIMA_HOME="$AI_VAULT_LIMA" limactl list -q); then
+    for name in ${(f)names}; do
+      [[ "$name" != "$_AI_VAULT_LAST_VM" ]] || continue
+      if ! st=$(LIMA_HOME="$AI_VAULT_LIMA" limactl list -f '{{.Status}}' "$name"); then
+        unknown=1
+      elif [[ "$st" == Running ]]; then
+        others+=("$name")
+      fi
+    done
+  else
+    unknown=1
+  fi
+  if (( ${#others} )); then
+    echo "Leaving AI Vault unlocked: other VMs are running (${others[*]})." >&2
+    return $rc
+  fi
+  if (( unknown )); then
+    echo "Leaving AI Vault unlocked: cannot determine which VMs are running. Run vault-lock to stop them all and lock." >&2
+    lock_rc=1
+  else
+    vault-lock || lock_rc=$?
+  fi
+  (( rc == 0 )) || return $rc
+  return $lock_rc
 }
 
 # Initialize golden vault-base VM or upgrade OpenCode v2 across base + ai-ephemeral
@@ -1167,6 +1229,7 @@ EOF
   local proxy_pid="" ready_file=""
   local -a env_args=()
   if (( use_proxy )); then
+    setopt local_options no_xtrace
     local bridge_ip bridge_subnet cap_token
     read -r bridge_ip bridge_subnet < <("$AI_VAULT_HOME/bin/ai-sandbox" container-net)
     cap_token="ai_cap_$(openssl rand -hex 24)"

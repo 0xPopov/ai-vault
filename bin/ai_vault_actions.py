@@ -107,9 +107,10 @@ class Actions:
         self.machines = machines  # a function that lists the VMs
         self.job = None
         self.locking = False
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._window = None  # the open macOS window
         self._keys = (0.0, {})
+        self._keys_gen = 0  # goes up when a job ends: an older look at the Keychain is out of date then
         self._scripts = None
         self._actions = {
             "create": self._create, "unlock": self._unlock, "lock": self._lock_vault, "setup-vm": self._setup_vm,
@@ -124,7 +125,8 @@ class Actions:
 
     @property
     def busy(self):
-        return bool(self.job and self.job["state"] in ("asking", "running"))
+        with self._lock:
+            return bool(self.job and self.job["state"] in ("asking", "running"))
 
     def start(self, name, target=""):
         action = self._actions.get(name)
@@ -134,18 +136,23 @@ class Actions:
             if self.busy:
                 raise Refused("Something is still running. Wait until it has finished.")
             self.job = {"id": time.time_ns(), "action": name, "target": target, "state": "running", "lines": [],
-                        "message": "", "started": activity.now_ms()}
+                        "message": "", "started": activity.now_ms(), "ended": None}
         threading.Thread(target=self._run_job, args=(action, target), daemon=True).start()
 
     def cancel(self):
         """Closes an open question. Work that has started is not interrupted."""
-        window = self._window
+        with self._lock:
+            window = self._window
         if window:
-            window.terminate()
+            try:
+                window.terminate()
+            except OSError:
+                pass
 
     def view(self):
-        job = self.job
-        return {**job, "lines": job["lines"][-MAX_LINES:]} if job else None
+        with self._lock:
+            job = self.job
+            return {**job, "lines": list(job["lines"][-MAX_LINES:])} if job else None
 
     def setup(self):
         return {"vault": os.path.exists(self.bundle), "keys": self._saved_keys(), "logs": self._log_settings()}
@@ -158,7 +165,8 @@ class Actions:
     # ------------------------------------------------------------ jobs
 
     def _run_job(self, action, target):
-        job = self.job
+        with self._lock:
+            job = self.job
         try:
             message, state = action(target) or "Done.", "done"
         except Cancelled:
@@ -167,22 +175,27 @@ class Actions:
             message, state = str(error), "failed"
         except Exception as error:  # the page must never wait forever
             message, state = f"Unexpected problem: {type(error).__name__}", "failed"
-        self._keys = (0.0, {})
-        self.locking = False
-        job["ended"] = activity.now_ms()
-        job["message"] = message
-        job["state"] = state
+        with self._lock:
+            self._keys = (0.0, {})
+            self._keys_gen += 1
+            self.locking = False
+            job["ended"] = activity.now_ms()
+            job["message"] = message
+            job["state"] = state
 
     def _ask(self, script, *texts):
-        self.job["state"] = "asking"
         try:
-            self._window = subprocess.Popen([OSASCRIPT, "-e", script, *texts], stdin=subprocess.DEVNULL,
-                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd="/")
-            answer, error = self._window.communicate()
-            code = self._window.returncode
+            window = subprocess.Popen([OSASCRIPT, "-e", script, *texts], stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd="/")
+            with self._lock:  # together: a question that shows as open can always be cancelled
+                self._window = window
+                self.job["state"] = "asking"
+            answer, error = window.communicate()
+            code = window.returncode
         finally:
-            self._window = None
-            self.job["state"] = "running"
+            with self._lock:
+                self._window = None
+                self.job["state"] = "running"
         if code < 0 or b"-128" in error:
             raise Cancelled
         if code:
@@ -215,7 +228,8 @@ class Actions:
                     output.append(line)
                     del output[:-MAX_LINES]
                     if show:
-                        self.job["lines"] = output[-MAX_LINES:]
+                        with self._lock:
+                            self.job["lines"] = output[-MAX_LINES:]
         return process.wait(), "\n".join(output)
 
     def _shell(self, *words, failed):
@@ -255,7 +269,8 @@ class Actions:
                              "--fs", "APFS", "--stdinpassphrase", self.bundle], secret)
         if code:
             raise Refused("macOS could not create the vault.")
-        self._attach(secret)
+        if not self._attach(secret):
+            raise Refused("The vault was created, but macOS could not unlock it.")
         return "Your vault is created and unlocked."
 
     def _attach(self, secret):
@@ -263,7 +278,8 @@ class Actions:
         if code:
             if "passphrase" in output.lower():
                 return False
-            self.job["lines"] = output.splitlines()
+            with self._lock:
+                self.job["lines"] = output.splitlines()
             raise Refused("macOS could not open the vault.")
         if not self._unlocked():
             raise Refused(f"The vault opened, but not at {self.volume}. Eject it in Finder and try again.")
@@ -323,10 +339,12 @@ class Actions:
                         failed="The setup did not finish. Check your internet connection and try again.")
         except Refused:
             # A half-finished base would look ready. It is new, so nothing of the user is in there.
-            output = self.job["lines"]
+            with self._lock:
+                output = list(self.job["lines"])
             if "vault-base" in self._names():
                 self._shell("vault-rm", "--force", "vault-base", failed="The setup did not finish. Choose Set up again.")
-            self.job["lines"] = output
+            with self._lock:
+                self.job["lines"] = output
             raise
         return "The base machine is ready. You can start an agent now."
 
@@ -363,15 +381,19 @@ class Actions:
     # ------------------------------------------------------------ API keys
 
     def _saved_keys(self):
-        when, value = self._keys
+        with self._lock:
+            when, value = self._keys
+            generation = self._keys_gen
         if not when or time.monotonic() - when > KEY_CACHE_SECONDS:
             user = os.environ.get("USER") or getpass.getuser()
             value = {name: subprocess.run(  # without -w: only checks that it exists
                 [SECURITY, "find-generic-password", "-a", user, "-s", f"ai-sandbox:{service}"], check=False,
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
                      for name, (_, service) in KEYS.items()}
-            self._keys = (time.monotonic(), value)
-        return value
+            with self._lock:
+                if generation == self._keys_gen:
+                    self._keys = (time.monotonic(), value)
+        return dict(value)
 
     def _key_set(self, name):
         if name not in KEYS:
@@ -381,6 +403,8 @@ class Actions:
                                   "Virtual machines never get it.", "Save key").strip()
         if not secret:
             raise Refused("The key was empty. Nothing was saved.")
+        if "\n" in secret or "\r" in secret:
+            raise Refused("The key was not saved. It must be 1 to 1000 plain characters without line breaks.")
         code, _ = self._run([str(ROOT / "bin/ai-sandbox"), "keys", "set", name], secret + "\n", show=False)
         if code:
             raise Refused("The key was not saved. It must be 1 to 1000 plain characters.")
@@ -473,7 +497,8 @@ class Actions:
         found = [path for path in Path(folder).glob(".vault-pull-*") if path.is_dir() and not path.is_symlink()]
         if not found:
             raise Refused("There are no pulled changes in this folder. Choose Get changes from a copy first.")
-        newest = max(found, key=lambda path: path.stat().st_mtime)
+        sealed = [path for path in found if (path / "receipt.json").is_file() and not (path / "receipt.json").is_symlink()]
+        newest = max(sealed or found, key=lambda path: path.stat().st_mtime)
         when = time.strftime("%d %b, %H:%M", time.localtime(newest.stat().st_mtime))
         self._ask(CONFIRM, f"Apply the changes pulled on {when} to {folder}? Look at them first in {newest.name}.",
                   "Apply")

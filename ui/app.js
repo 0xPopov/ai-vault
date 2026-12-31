@@ -115,7 +115,11 @@ async function refresh() {
     const next = await ask("/api/state");
     let changed = false;
     if (open && !next.locked) changed = await readEvents(open);
-    if (open && next.locked) open.events = [];
+    if (open && next.locked) {
+      open.events = [];
+      open.offset = 0;
+      open.calls.clear();
+    }
     state = next;
     stopped("");
     const print = JSON.stringify([next.locked, next.sessions, next.machines, next.setup, next.job]);
@@ -156,7 +160,7 @@ function addEvent(target, event) {
     return;
   }
   const last = target.events[target.events.length - 1];
-  if (event.k === "blocked" && last && last.k === "blocked" && last.path === event.path && last.method === event.method) {
+  if (event.k === "blocked" && last && last.k === "blocked" && last.path === event.path && last.method === event.method && last.reason === event.reason) {
     last.times = (last.times || 1) + 1;
     return;
   }
@@ -259,7 +263,7 @@ const MORE = [
   ["rebind", "Switch from copy to folder", "vault --rebind", "Lets the machine change your real folder from now on.", BASE],
   ["excludes", "Files that are never copied", "vault-copy-excludes", "Lists the secrets and settings that stay on your Mac."],
   ["macos-base", "Set up a macOS machine", "vault-init-base --os macos", "Experimental. A large download, with some steps by hand.", "vault"],
-  ["macos", "Open a macOS machine", "vault --os macos", "Experimental. Works on a copy of a project.", MAC],
+  ["macos", "Open a macOS machine", "vault --os macos --no-proxy", "Experimental. Works on a copy of a project.", MAC],
   ["macos-pull", "Get changes from macOS", "vault-pull --os macos", "Experimental. Brings changes to a separate folder.", MAC],
 ];
 const busy = () => Boolean(state && state.job && ["asking", "running"].includes(state.job.state));

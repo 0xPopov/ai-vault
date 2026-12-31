@@ -307,7 +307,7 @@ cmd_logs() {
 
 # A small app with the ai-vault icon that opens the dashboard. It only runs this checkout, so it needs no updates.
 cmd_app() {
-  local app="${1:-$HOME/Applications}/ai-vault.app" id=ai-vault.dashboard contents plist volume=""
+  local app="${1:-$HOME/Applications}/ai-vault.app" id=ai-vault.dashboard contents plist
   contents="$app/Contents"
   plist="$contents/Info.plist"
   if [[ -L "$app" ]] ||
@@ -326,12 +326,20 @@ cmd_app() {
   plutil -insert LSUIElement -bool true "$plist"  # it only opens the browser
   plutil -insert LSArchitecturePriority -json "[\"arm64\"]" "$plist"  # else macOS asks for Rosetta to run a script
   cp "$REPO_ROOT/ui/icon.icns" "$contents/Resources/icon.icns"
-  # Finder does not read ~/.zshrc, so keep another vault volume here.
-  if [[ "$AI_VAULT_VOL" != /Volumes/AIVault ]]; then volume="export AI_VAULT_VOL=$(printf %q "$AI_VAULT_VOL")"; fi
+  # Finder does not read ~/.zshrc, so keep custom vault paths here.
+  local env_lines=""
+  if [[ "$AI_VAULT_VOL" != /Volumes/AIVault ]]; then
+    env_lines+="export AI_VAULT_VOL=$(printf %q "$AI_VAULT_VOL")"$'\n'
+  fi
+  if [[ "$AI_VAULT_LIMA" != "$AI_VAULT_VOL/lima" ]]; then
+    env_lines+="export AI_VAULT_LIMA=$(printf %q "$AI_VAULT_LIMA")"$'\n'
+  fi
+  if [[ "$AI_VAULT_BUNDLE" != "$HOME/.ai-vault.sparsebundle" ]]; then
+    env_lines+="export AI_VAULT_BUNDLE=$(printf %q "$AI_VAULT_BUNDLE")"$'\n'
+  fi
   cat > "$contents/MacOS/ai-vault" <<APP
 #!/bin/bash
-$volume
-$(printf %q "$SCRIPT_DIR/ai-sandbox") ui && exit
+${env_lines}$(printf %q "$SCRIPT_DIR/ai-sandbox") ui && exit
 /usr/bin/osascript -e 'display alert "ai-vault could not open the dashboard" message "If you moved the ai-vault folder, run install.sh in it again. Otherwise run vault-ui in Terminal to see the error."' >/dev/null
 exit 1
 APP
