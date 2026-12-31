@@ -109,9 +109,12 @@ web() {
 }
 pause() { : > "at-$1"; i=0; while [ ! -f "go-$1" ] && [ $i -lt 60 ]; do sleep 1; i=$((i+1)); done; }
 web first "$1"; pause 1; web second "$1"
-timeout 40 curl -s --limit-rate 2k -o /dev/null https://proof.ovh.net/files/100Mb.dat & long=$!
+timeout 40 curl -s --limit-rate 2M -o /dev/null https://proof.ovh.net/files/100Mb.dat & long=$!
 sleep 4; kill -0 $long 2>/dev/null && echo "download running"
-pause 2; sleep 2; kill -0 $long 2>/dev/null && echo "download SURVIVED" || echo "download cut"
+pause 2
+# curl first reads what had already arrived in the guest before the cut: several megabytes, so not with a low rate.
+i=0; while kill -0 $long 2>/dev/null && [ $i -lt 15 ]; do sleep 1; i=$((i+1)); done
+kill -0 $long 2>/dev/null && echo "download SURVIVED" || echo "download cut"
 web third "$1"
 SH
 live_switch() {  # $1 vault or ai-tmp, $2 name on the page
