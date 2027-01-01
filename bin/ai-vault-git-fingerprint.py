@@ -319,6 +319,9 @@ class Fingerprint:
                 identity, data, size = loaded
                 if data is not None:
                     self.digests[identity] = [hashlib.sha256(data).hexdigest(), size]
+                    if size > MAX_FILE_BYTES:
+                        # Only the start is hashed. Any write moves ctime, and it cannot be set back.
+                        self.digests[identity].append(info.st_ctime_ns)
                 parts += self.digests[identity]
         self.entries[name] = hashlib.sha256(json.dumps(parts).encode()).hexdigest()
         return data
@@ -383,6 +386,10 @@ class Fingerprint:
                     continue
             else:
                 content = self.add(path, content=True)
+                # Settings after the limit would not be followed, and Git reads them.
+                if content and len(content) >= MAX_FILE_BYTES:
+                    name = os.path.relpath(path, self.root)
+                    raise ValueError('Git config is too large to check: ' + json.dumps(name))
                 self.settings[identity] = config_settings(content) if content else []
             # The same file read from another folder has other targets.
             folder = os.path.dirname(path)
