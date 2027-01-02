@@ -241,7 +241,10 @@ vault-pull                     # Afterwards: review and bring the changes back
 vault-ssh --remove             # Forget the SSH host
 ```
 
-Add `Include ai-vault/*.config` once at the top of `~/.ssh/config`. Then choose the host in the app (Codex: Settings > Connections. Claude Desktop: Code tab > Add SSH connection).
+Add `Include ai-vault/*.config` once at the top of `~/.ssh/config`. Keep the VM running while you connect. Leave the host blocks in the file managed by `vault-ssh`. A copy in `~/.ssh/config` would survive `vault-ssh --remove` and a switch to a live mount.
+
+- **Codex:** Open Settings > Connections > SSH, click **Add**, and select the host printed by `vault-ssh`. The connections list can be empty until you add it.
+- **Claude Desktop:** Open the Code tab and choose **Add SSH connection**.
 
 Know the difference from `vault codex` and `vault claude`:
 
