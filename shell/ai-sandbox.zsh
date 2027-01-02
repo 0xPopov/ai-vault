@@ -712,7 +712,12 @@ EOF
   # Not earlier: a running VM that was refused above belongs to another session.
   _AI_VAULT_LAST_VM="$vm_name"
   # A desktop app must not keep an SSH alias to a VM that can write to the Mac: remove it before starting.
-  (( copy_mode )) || rm -f "$HOME/.ssh/ai-vault/$vm_name.config"
+  if (( ! copy_mode )); then
+    rm -f "$HOME/.ssh/ai-vault/$vm_name.config" || {
+      echo "Cannot remove SSH host for '$vm_name'; refusing the live mount." >&2
+      return 1
+    }
+  fi
   if [[ "$vm_status" != "Running" ]]; then
     if (( copy_mode )); then
       LIMA_HOME="$AI_VAULT_LIMA" limactl edit "$vm_name" --mount-none --start=false >/dev/null || return 1
