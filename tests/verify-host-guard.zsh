@@ -204,6 +204,18 @@ sys.exit(peak > 600 * 1024)' \
   eval "$3"
   [[ "$before" != "$(fingerprint "$PWD")" ]] || fail "not detected: $name"
 }
+# Only the start of a large file is read: a later change of the same size must still count.
+finishes 'same size change past the read limit' \
+  'dd if=/dev/null of=.git/hooks/pre-push bs=1 seek=17825792 2>/dev/null' \
+  'print -n x | dd of=.git/hooks/pre-push bs=1 seek=17000000 conv=notrunc 2>/dev/null'
+# A config that cannot be read completely can hide a hooksPath, so the check must not succeed.
+new_repo
+cd "$tmp/repo"
+dd if=/dev/null of="$tmp/repo/.git/config" bs=1 seek=17825792 2>/dev/null
+if fingerprint "$tmp/repo" >/dev/null 2> "$tmp/fingerprint-error"; then fail 'a config larger than the read limit was accepted'; fi
+[[ "$(<"$tmp/fingerprint-error")" == *'Git config is too large to check'* ]] || fail 'missing oversized config message'
+[[ "$(<"$tmp/fingerprint-error")" != *Traceback* ]] || fail 'oversized config printed a traceback'
+
 for group in modules worktrees; do
   traces "$group linked out of the project" 'rm -rf .git/$group' 'ln -s "$outside" .git/$group'
   traces "folder in $group linked out of the project" 'true' 'ln -s "$outside" .git/$group/sub'
