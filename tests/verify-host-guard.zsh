@@ -212,7 +212,9 @@ finishes 'same size change past the read limit' \
 new_repo
 cd "$tmp/repo"
 dd if=/dev/null of="$tmp/repo/.git/config" bs=1 seek=17825792 2>/dev/null
-if fingerprint "$tmp/repo" >/dev/null 2>&1; then fail 'a config larger than the read limit was accepted'; fi
+if fingerprint "$tmp/repo" >/dev/null 2> "$tmp/fingerprint-error"; then fail 'a config larger than the read limit was accepted'; fi
+[[ "$(<"$tmp/fingerprint-error")" == *'Git config is too large to check'* ]] || fail 'missing oversized config message'
+[[ "$(<"$tmp/fingerprint-error")" != *Traceback* ]] || fail 'oversized config printed a traceback'
 
 for group in modules worktrees; do
   traces "$group linked out of the project" 'rm -rf .git/$group' 'ln -s "$outside" .git/$group'

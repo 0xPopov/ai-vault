@@ -480,4 +480,8 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except ValueError as exc:
+        print('Git fingerprint failed: ' + str(exc), file=sys.stderr)
+        sys.exit(1)
