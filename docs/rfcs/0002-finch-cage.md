@@ -4,7 +4,7 @@
 |---|---|
 | Author | @0xPopov |
 | Status | Proposal, concept only |
-| Depends on | #15 and the Rules tab RFC |
+| Depends on | #15 and the Rules tab RFC (#24) |
 
 ![Finch Cage concept: the idea, the desktop and its page](assets/finch-cage-proposal.png)
 
@@ -55,6 +55,7 @@ Touch ID, AirDrop, camera, USB devices, Docker Desktop, and more than two macOS 
 
 ## Alternatives
 
+- **`vault-ssh` (#27):** the lighter option for coding only. The app stays on the Mac and works in a VM over SSH. The app itself is not isolated, and computer use is not covered. Both can exist side by side.
 - **Run the apps in a separate macOS user account:** lighter, but it shares the system, the network and installed apps.
 - **Other VM apps:** they give you a Mac VM, but not the rules, the review of changes or the activity log of ai-vault.
 - **Only command-line agents:** the current state; it leaves the desktop apps uncovered.
