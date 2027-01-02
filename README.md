@@ -230,6 +230,30 @@ vault-pull --apply --delete <dir>   # Same, plus apply deletions listed in the p
 
 ---
 
+### Experimental: use a desktop app with a Vault VM
+
+The Codex app and Claude Desktop can work on a remote machine over SSH. `vault-ssh` makes a copy-mode VM such a machine: the window stays on your Mac, and the agent reads, edits and runs inside the VM.
+
+```bash
+vault --copy --no-proxy true   # Create the isolated copy and leave the VM running
+vault-ssh                      # Write the SSH host and show its name and project folder
+vault-pull                     # Afterwards: review and bring the changes back
+vault-ssh --remove             # Forget the SSH host
+```
+
+Add `Include ai-vault/*.config` once at the top of `~/.ssh/config`. Keep the VM running while you connect. Leave the host blocks in the file managed by `vault-ssh`. A copy in `~/.ssh/config` would survive `vault-ssh --remove` and a switch to a live mount.
+
+- **Codex:** Open Settings > Connections > SSH, click **Add**, and select the host printed by `vault-ssh`. The connections list can be empty until you add it.
+- **Claude Desktop:** Open the Code tab and choose **Add SSH connection**.
+
+Know the difference from `vault codex` and `vault claude`:
+
+- **The sign-in lives in the VM.** `ai-proxy` is not used, so your account token is on that machine. Codex must be installed and signed in there. Claude Desktop installs Claude Code and signs in by itself.
+- **Claude Desktop opens a way back.** [Anthropic warns](https://code.claude.com/docs/en/desktop-ssh) that whoever controls the remote machine can act as you in Claude and use some tools on your computer while connected. Do not use it for code you do not trust.
+- **No activity log.** These sessions are not shown in `vault-ui`.
+- A live mount is refused, and switching the VM to one removes the SSH host.
+- For a macOS VM add `--os macos` to `vault`, `vault-ssh` and `vault-pull`.
+
 ## Giving Agents Access to GitHub & Other APIs (Without Sharing Keys)
 
 By default, agents cannot access GitHub or third-party APIs. You can turn them on per session while keeping the real tokens on your Mac, in macOS Keychain or your password manager.

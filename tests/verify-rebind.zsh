@@ -9,7 +9,7 @@ volume="$tmp/volume"
 tmp="$tmp/project"  # Apart: the vault itself is refused as a project.
 mkdir "$volume" "$tmp"
 cd "$tmp"
-export AI_VAULT_VOL="$volume" AI_VAULT_LIMA="$volume/lima" AI_VAULT_MODE=project
+export HOME="$sandbox/home" AI_VAULT_VOL="$volume" AI_VAULT_LIMA="$volume/lima" AI_VAULT_MODE=project
 mkdir -p "$AI_VAULT_LIMA/linux-test"
 _iterm_set_profile() { :; }
 _ai_vault_copy_workspace() { :; }
@@ -53,7 +53,21 @@ for launcher in vault oc; do
   case_run "$launcher-copy" "$launcher" --name linux-test --no-proxy --copy
   grep -q '^shell --workdir /workspace' calls
   if grep -Eq '^(stop|edit|start) ' calls; then exit 1; fi
+  mkdir -p "$HOME/.ssh/ai-vault" && : > "$HOME/.ssh/ai-vault/linux-test.config"
+  # A failed alias removal must not let a live mount start.
+  rm() {
+    if [[ "$*" == "-f $HOME/.ssh/ai-vault/linux-test.config" ]]; then return 1; fi
+    command rm "$@"
+  }
+  : > calls
+  if "$launcher" --name linux-test --no-proxy --rebind >/dev/null 2>&1; then
+    echo "FAIL: $launcher continued after SSH alias removal failed"; exit 1
+  fi
+  if grep -Eq '^(edit|start) ' calls; then echo "FAIL: live mount started with stale SSH alias"; exit 1; fi
+  unfunction rm
+  print Running > state; : > mount
   case_run "$launcher-rebind" "$launcher" --name linux-test --no-proxy --rebind
+  [[ ! -e "$HOME/.ssh/ai-vault/linux-test.config" ]] || { echo "FAIL: $launcher kept the SSH host of a live mount"; exit 1; }
   grep -q '^stop ' calls && grep -q '^start ' calls || exit 1
   [[ "$(cat mount)" == "$PWD" ]]
   case_run "$launcher-live" "$launcher" --name linux-test --no-proxy
