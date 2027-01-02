@@ -1296,11 +1296,18 @@ vault-ssh() {
   config=$(LIMA_HOME="$AI_VAULT_LIMA" limactl list --json "$vm_name") || return 1
   if ! jq -e '(.config.mounts // []) | length == 0' <<<"$config" >/dev/null ||
       [[ ! -e "$AI_VAULT_LIMA/$vm_name/.copy-source" ]]; then
-    echo "vault-ssh needs an isolated copy: run 'vault --copy --no-proxy true' first." >&2
+    echo "vault-ssh needs an isolated copy: run 'AI_VAULT_LIVE_SWITCH=off vault --copy --no-proxy true' first." >&2
     return 1
   fi
   if [[ $(jq -r .status <<<"$config") != Running || ! -f "$lima_config" ]]; then
-    echo "VM '$vm_name' is not running: run 'vault --copy --no-proxy true' first." >&2
+    echo "VM '$vm_name' is not running: run 'AI_VAULT_LIVE_SWITCH=off vault --copy --no-proxy true' first." >&2
+    return 1
+  fi
+  # The web gate of a sealed VM belongs to a vault session. An app that comes in over SSH has no way out.
+  if _ai_vault_is_offline "$vm_name"; then
+    echo "VM '$vm_name' has a sealed network, so a desktop app could not reach the internet from it." >&2
+    echo "If network isolation is on, turn it off in vault-ui. Then run: vault-stop $vm_name" >&2
+    echo "and start the VM again with: AI_VAULT_LIVE_SWITCH=off vault --copy --no-proxy true" >&2
     return 1
   fi
   local workspace
