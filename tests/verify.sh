@@ -23,7 +23,7 @@ python3 -m py_compile "$REPO_ROOT/bin/ai_vault_activity.py" "$REPO_ROOT/bin/ai_v
 jq empty "$REPO_ROOT/iterm2/ai-sandbox.json" && pass "iterm2/ai-sandbox.json valid JSON" || fail "iterm2/ai-sandbox.json valid JSON"
 
 python3 "$REPO_ROOT/tests/verify-rsync.py" && pass "rsync version boundaries" || fail "rsync version boundaries"
-for check in host-guard lazy-rsync tmp-return copy pull excludes rebind golden oc macos; do
+for check in host-guard lazy-rsync tmp-return copy pull excludes rebind golden oc macos ssh; do
   zsh "$REPO_ROOT/tests/verify-$check.zsh" && pass "$check regression" || fail "$check regression"
 done
 zsh "$REPO_ROOT/tests/verify-network.zsh" && pass "network regression" || fail "network regression"

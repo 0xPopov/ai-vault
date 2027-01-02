@@ -916,6 +916,13 @@ EOF
 
   # Not earlier: a running VM that was refused above belongs to another session.
   _AI_VAULT_LAST_VM="$vm_name"
+  # A desktop app must not keep an SSH alias to a VM that can write to the Mac: remove it before starting.
+  if (( ! copy_mode )); then
+    rm -f "$HOME/.ssh/ai-vault/$vm_name.config" || {
+      echo "Cannot remove SSH host for '$vm_name'; refusing the live mount." >&2
+      return 1
+    }
+  fi
   if [[ "$vm_status" != "Running" ]]; then
     if (( copy_mode )); then
       LIMA_HOME="$AI_VAULT_LIMA" limactl edit "$vm_name" --mount-none --start=false >/dev/null || return 1
@@ -1250,6 +1257,76 @@ vault-ls() {
 # Open the dashboard: which agent did what, and when
 vault-ui() {
   "$AI_VAULT_HOME/bin/ai-sandbox" ui "$@"
+}
+
+# Experimental: let a desktop app (Codex, Claude Desktop) open a copy-mode VM over SSH.
+vault-ssh() {
+  local os=linux custom_name="" remove=0
+  while (( $# > 0 )); do
+    case "$1" in
+      --os) _ai_vault_os "${2:-}" || return 1; os="$2"; shift 2 ;;
+      --name)
+        [[ -n "${2:-}" ]] || { echo "--name requires a VM name." >&2; return 1; }
+        custom_name="$2"; shift 2 ;;
+      --remove) remove=1; shift ;;
+      -h|--help) echo "Usage: vault-ssh [--os linux|macos] [--name <vm>] [--remove]"; return 0 ;;
+      *) echo "Unknown vault-ssh option: $1" >&2; return 1 ;;
+    esac
+  done
+  [[ -z "$custom_name" ]] || _ai_vault_validate_name "$custom_name" || return 1
+  local vm_name="$custom_name"
+  if [[ -z "$vm_name" ]]; then
+    if [[ "$AI_VAULT_MODE" == shared && $os != macos ]]; then
+      vm_name=vault
+    else
+      vm_name=$(_ai_vault_project "$os") || return 1
+    fi
+  fi
+  local folder="$HOME/.ssh/ai-vault"
+  local file="$folder/$vm_name.config"
+  if (( remove )); then
+    rm -f "$file" || return 1
+    echo "Removed the SSH host lima-$vm_name."
+    return 0
+  fi
+  [[ -d "$AI_VAULT_VOL" ]] || { echo "AI Vault is locked." >&2; return 1; }
+  local lima_config="$AI_VAULT_LIMA/$vm_name/ssh.config"
+  [[ "$lima_config" != *[\"[:cntrl:]]* ]] || { echo "Unsupported characters in the Lima path." >&2; return 1; }
+  local config
+  config=$(LIMA_HOME="$AI_VAULT_LIMA" limactl list --json "$vm_name") || return 1
+  if ! jq -e '(.config.mounts // []) | length == 0' <<<"$config" >/dev/null ||
+      [[ ! -e "$AI_VAULT_LIMA/$vm_name/.copy-source" ]]; then
+    echo "vault-ssh needs an isolated copy: run 'vault --copy --no-proxy true' first." >&2
+    return 1
+  fi
+  if [[ $(jq -r .status <<<"$config") != Running || ! -f "$lima_config" ]]; then
+    echo "VM '$vm_name' is not running: run 'vault --copy --no-proxy true' first." >&2
+    return 1
+  fi
+  local workspace
+  workspace=$(_ai_vault_workspace "$vm_name" "$os" "$config") || return 1
+
+  # ssh uses the first value it finds. The last block keeps the name from resolving elsewhere
+  # when the vault is locked and Lima's file is gone.
+  (
+    umask 077
+    mkdir -p "$folder" && print -r -- "# Written by vault-ssh. Remove with: vault-ssh --remove
+Host lima-$vm_name
+  ForwardAgent no
+  ForwardX11 no
+  Include \"$lima_config\"
+
+Host lima-$vm_name
+  HostName vault-is-locked.invalid" > "$file"
+  ) || return 1
+  echo "SSH host lima-$vm_name is ready. Project folder in the VM: $workspace"
+  if ! grep -Eiq '^[[:space:]]*Include[[:space:]]+ai-vault/\*\.config[[:space:]]*$' "$HOME/.ssh/config" 2>/dev/null; then
+    echo "Add this line once, at the top of ~/.ssh/config:"
+    echo "  Include ai-vault/*.config"
+  fi
+  echo "The app runs its agent inside the VM and signs in there, not through ai-proxy."
+  echo "Claude Desktop also lets that machine act as you in Claude, connectors included: use only for trusted code."
+  echo "These sessions are not in vault-ui. Bring changes back with vault-pull."
 }
 
 # Stop a project VM, named VM, or --all
